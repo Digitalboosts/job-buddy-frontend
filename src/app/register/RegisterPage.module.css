@@ -1,0 +1,224 @@
+.formInner {
+  max-width: 440px;
+}
+.formPanel {
+  padding-top: 86px;
+  padding-bottom: 24px;
+}
+.formIntro {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.welcomeIcon {
+  margin-bottom: 0;
+}
+.freeBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border: 1px solid var(--auth-line);
+  border-radius: 100px;
+  color: var(--auth-accent);
+  background: var(--auth-mint-wash);
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+.freeBadge span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.formHeader {
+  margin-bottom: 20px;
+}
+.formHeader h1 {
+  font-size: clamp(28px, 2.5vw, 34px);
+}
+.form {
+  gap: 15px;
+}
+.passwordFields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.passwordFields > div {
+  min-width: 0;
+}
+.passwordFields > div > div {
+  gap: 8px;
+  padding-inline: 12px;
+}
+.passwordFields button {
+  width: 23px;
+}
+.passwordFields input {
+  font-size: 12px;
+}
+.passwordMatch {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: -9px;
+  color: var(--auth-accent);
+  font-size: 11px;
+}
+.signupNote {
+  margin-top: -7px;
+  font-size: 11px;
+  color: var(--auth-muted);
+  text-align: center;
+}
+.alternateAccount {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 20px;
+  font-size: 12px;
+  color: var(--auth-muted);
+}
+.alternateAccount a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--auth-accent);
+  font-weight: 600;
+}
+.alternateAccount a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.formFooter {
+  margin-top: 18px;
+}
+.orbit {
+  transform-origin: 280px 175px;
+  animation: orbit 36s linear infinite;
+}
+.signal {
+  animation: signal 4s ease-in-out infinite;
+}
+@keyframes orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes signal {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@media (min-width: 851px) and (max-width: 1100px) {
+  .passwordFields {
+    grid-template-columns: 1fr;
+    gap: 15px;
+  }
+}
+@media (max-width: 850px) {
+  .formPanel {
+    padding-top: 84px;
+    padding-bottom: 20px;
+  }
+}
+@media (max-width: 480px) {
+  .formPanel {
+    padding-top: 78px;
+    padding-bottom: 16px;
+  }
+  .formHeader h1 {
+    font-size: clamp(24px, 7vw, 29px);
+  }
+  .passwordFields {
+    grid-template-columns: 1fr;
+    gap: 15px;
+  }
+  .passwordFields > div > div {
+    gap: 11px;
+    padding-inline: 16px;
+  }
+  .passwordFields input {
+    font-size: 16px;
+  }
+  .passwordFields button {
+    width: 32px;
+  }
+  .freeBadge {
+    font-size: 8px;
+  }
+}
+
+@media (max-height: 800px) and (min-width: 851px) {
+  .formPanel {
+    padding-top: 76px;
+    padding-bottom: 16px;
+  }
+  .formIntro {
+    margin-bottom: 12px;
+  }
+  .formHeader {
+    margin-bottom: 16px;
+  }
+  .form,
+  .passwordFields {
+    gap: 12px;
+  }
+}
+@media (max-height: 700px) and (max-width: 850px) {
+  .formIntro {
+    display: none;
+  }
+  .formPanel {
+    padding-top: 70px;
+    padding-bottom: 8px;
+  }
+  .formHeader {
+    margin-bottom: 15px;
+  }
+  .formHeader p {
+    display: none;
+  }
+  .form,
+  .passwordFields {
+    gap: 12px;
+  }
+  .alternateAccount {
+    margin-top: 14px;
+  }
+  .formFooter {
+    margin-top: 14px;
+  }
+}
+@media (max-height: 600px) {
+  .formIntro {
+    display: none;
+  }
+  .formFooter {
+    margin-top: 6px;
+  }
+  .form,
+  .passwordFields {
+    gap: 8px;
+  }
+  .alternateAccount {
+    margin-top: 8px;
+  }
+  .form label {
+    font-size: 11px;
+    margin-bottom: 4px;
+  }
+  .signupNote {
+    display: none;
+  }
+}

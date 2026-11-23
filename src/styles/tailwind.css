@@ -1,0 +1,435 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: #f8fafc;
+    --foreground: #0f172a;
+    --primary: #059669;
+    --primary-foreground: #ffffff;
+    --primary-hover: #047857;
+    --secondary: #f1f5f9;
+    --secondary-foreground: #475569;
+    --accent: #7c3aed;
+    --accent-foreground: #ffffff;
+    --muted: #f1f5f9;
+    --muted-foreground: #64748b;
+    --card: #ffffff;
+    --card-foreground: #0f172a;
+    --border: #e2e8f0;
+    --input: #ffffff;
+    --ring: #059669;
+    --radius: 0.5rem;
+    --font-sans: var(--font-geist-sans), 'Geist', sans-serif;
+    --success: #059669;
+    --warning: #d97706;
+    --danger: #dc2626;
+    --info: #2563eb;
+    --danger-soft-bg: rgba(220, 38, 38, 0.1);
+    --danger-soft-bg-hover: rgba(220, 38, 38, 0.18);
+    --danger-soft-border: rgba(220, 38, 38, 0.3);
+    --focus-ring-glow: rgba(5, 150, 105, 0.18);
+    --row-hover-tint: rgba(15, 23, 42, 0.035);
+    /* Resume score chart: neutral "current" against the brand "improved" (checked for CVD). */
+    --chart-before: #7b8794;
+    --chart-after: #047857;
+  }
+
+  .dark {
+    --background: #0f1117;
+    --foreground: #e2e8f0;
+    --primary: #6ee7b7;
+    --primary-foreground: #0f1117;
+    --primary-hover: #34d399;
+    --secondary: #1e2130;
+    --secondary-foreground: #94a3b8;
+    --accent: #a78bfa;
+    --accent-foreground: #0f1117;
+    --muted: #1a1d27;
+    --muted-foreground: #64748b;
+    --card: #1a1d27;
+    --card-foreground: #e2e8f0;
+    --border: #2a2d3a;
+    --input: #252836;
+    --ring: #6ee7b7;
+    --success: #34d399;
+    --warning: #fbbf24;
+    --danger: #f87171;
+    --info: #60a5fa;
+    --danger-soft-bg: rgba(248, 113, 113, 0.15);
+    --danger-soft-bg-hover: rgba(248, 113, 113, 0.25);
+    --danger-soft-border: rgba(248, 113, 113, 0.3);
+    --focus-ring-glow: rgba(110, 231, 183, 0.15);
+    --row-hover-tint: rgba(255, 255, 255, 0.03);
+    --chart-before: #64748b;
+    --chart-after: #0fa676;
+  }
+
+  /* Marketing landing page (/landing) — its own palette, switched by the same .dark class. */
+  .landing {
+    --lp-bg: #f7f8f6;
+    --lp-line: #e4e7e3;
+    --lp-fg: #12161a;
+    --lp-fg-muted: #5a626c;
+    --lp-fg-soft: #4f5761;
+    --lp-fg-dim: #6b727b;
+    --lp-fg-subtle: #656d76;
+    --lp-fg-faint: #8a9099;
+    --lp-mint: #6ee7b7;
+    --lp-mint-hover: #4fd9a2;
+    --lp-mint-ink: #062a1e;
+    --lp-mint-line: #b7e6d2;
+    --lp-mint-wash: #e6f6ee;
+    --lp-accent-text: #0b7a51;
+    --lp-surface: #ffffff;
+    --lp-surface-line: #e3e6e2;
+    --lp-chrome-line: #eceeea;
+    --lp-dot: #d9ddd8;
+    --lp-tile: #f6f7f5;
+    --lp-tile-line: #e6e8e4;
+    --lp-row: #ffffff;
+    --lp-row-line: #eef0ec;
+    --lp-btn-line: #d3d8d2;
+    --lp-btn-line-hover: #9aa1a0;
+    --lp-panel: #ffffff;
+    --lp-panel-line: #e4e7e3;
+    --lp-band: #eff1ed;
+    --lp-dash: #d3d8d2;
+    --lp-dash-strong: #cfd4ce;
+    --lp-stripe: #f1f3f0;
+    --lp-quote-line: #e4e7e3;
+    --lp-avatar: #e6f6ee;
+    --lp-toggle-line: #dfe3de;
+    --lp-cta-bg: #e8f6ef;
+    --lp-popular-line: #7fcfae;
+    --lp-cta-text: #4c5a54;
+    --lp-cta-btn-line: #9fd6be;
+    --lp-danger: #b42318;
+    --lp-warn: #9a6700;
+    --lp-nav-bg: rgba(247, 248, 246, 0.85);
+    --lp-shadow: rgba(20, 30, 25, 0.12);
+  }
+
+  .dark .landing {
+    --lp-bg: #0d0f13;
+    --lp-line: #1d212a;
+    --lp-fg: #eef0f3;
+    --lp-fg-muted: #9aa1ad;
+    --lp-fg-soft: #aab1bc;
+    --lp-fg-dim: #6b7280;
+    --lp-fg-subtle: #8a919c;
+    --lp-fg-faint: #5b626e;
+    --lp-mint-hover: #a7f3d0;
+    --lp-mint-line: #2a4a3e;
+    --lp-mint-wash: #12221d;
+    --lp-accent-text: #6ee7b7;
+    --lp-surface: #14171d;
+    --lp-surface-line: #242934;
+    --lp-chrome-line: #222731;
+    --lp-dot: #2c313b;
+    --lp-tile: #191d24;
+    --lp-tile-line: #232833;
+    --lp-row: #171a20;
+    --lp-row-line: #1f242d;
+    --lp-btn-line: #2c323d;
+    --lp-btn-line-hover: #4a5262;
+    --lp-panel: #13161c;
+    --lp-panel-line: #20242d;
+    --lp-band: #101318;
+    --lp-dash: #2a2f39;
+    --lp-dash-strong: #2f3540;
+    --lp-stripe: #111419;
+    --lp-quote-line: #22262f;
+    --lp-avatar: #1d2a25;
+    --lp-toggle-line: #262b35;
+    --lp-cta-bg: #10201b;
+    --lp-popular-line: #2f6a55;
+    --lp-cta-text: #aab8b2;
+    --lp-cta-btn-line: #2f5a4a;
+    --lp-danger: #f6a5a5;
+    --lp-warn: #f5d38a;
+    --lp-nav-bg: rgba(13, 15, 19, 0.82);
+    --lp-shadow: rgba(0, 0, 0, 0.5);
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border);
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, h5, h6, p {
+    margin: 0;
+  }
+}
+
+@layer utilities {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .font-mono-data {
+    font-family: 'Geist Mono', 'JetBrains Mono', ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background-color: var(--border);
+    border-radius: 2px;
+  }
+
+  .text-hero-metric {
+    font-size: clamp(1.75rem, 3vw, 2.25rem);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.1;
+  }
+
+  .stack-trace-bg {
+    background: #0a0c10;
+  }
+
+  .row-hover {
+    transition: background-color 150ms ease;
+  }
+
+  .row-hover:hover {
+    background-color: var(--row-hover-tint);
+  }
+
+  .badge-base {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.125rem 0.5rem;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+  }
+
+  .glow-primary {
+    box-shadow: 0 0 12px var(--focus-ring-glow);
+  }
+
+  .sidebar-transition {
+    transition: width 300ms ease;
+  }
+
+  .content-transition {
+    transition: margin-left 300ms ease;
+  }
+
+  .fade-in {
+    animation: fadeIn 200ms ease forwards;
+  }
+
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .slide-up {
+    animation: slideUp 200ms ease forwards;
+  }
+
+  @keyframes slideUp {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .pulse-highlight {
+    animation: pulseHighlight 600ms ease forwards;
+  }
+
+  @keyframes pulseHighlight {
+    0% { background-color: var(--focus-ring-glow); }
+    100% { background-color: transparent; }
+  }
+
+  /* LinkedIn Apply Bot status animations */
+  .bot-ring {
+    animation: botRing 1.8s ease-out infinite;
+  }
+
+  @keyframes botRing {
+    0% { transform: scale(1); opacity: 0.55; }
+    100% { transform: scale(1.75); opacity: 0; }
+  }
+
+  .bot-float {
+    animation: botFloat 3s ease-in-out infinite;
+  }
+
+  @keyframes botFloat {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-3px); }
+  }
+
+  .bot-shimmer {
+    background-image: linear-gradient(90deg, transparent 0%, rgb(255 255 255 / 0.45) 50%, transparent 100%);
+    background-size: 200% 100%;
+    animation: botShimmer 1.4s linear infinite;
+  }
+
+  @keyframes botShimmer {
+    from { background-position: 200% 0; }
+    to { background-position: -200% 0; }
+  }
+
+  .bot-pop {
+    animation: botPop 420ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+  }
+
+  @keyframes botPop {
+    from { transform: scale(0.4); opacity: 0; }
+    to { transform: scale(1); opacity: 1; }
+  }
+
+  /* Top loading bar: creeps toward 90% while loading, then completes and fades. */
+  .top-bar {
+    box-shadow: 0 0 10px var(--primary), 0 0 4px var(--primary);
+    border-radius: 0 2px 2px 0;
+  }
+
+  .top-bar-loading {
+    animation: topBarGrow 10s cubic-bezier(0.08, 0.75, 0.2, 1) forwards;
+  }
+
+  .top-bar-done {
+    animation: topBarDone 450ms ease-out forwards;
+  }
+
+  @keyframes topBarGrow {
+    0% { width: 0%; }
+    15% { width: 45%; }
+    100% { width: 90%; }
+  }
+
+  @keyframes topBarDone {
+    0% { width: 90%; opacity: 1; }
+    50% { width: 100%; opacity: 1; }
+    100% { width: 100%; opacity: 0; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bot-ring, .bot-float, .bot-shimmer, .bot-pop { animation: none; }
+    .top-bar-loading { animation: none; width: 90%; }
+  }
+}
+
+@layer components {
+  .btn-primary {
+    @apply inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all duration-150 active:scale-95;
+    background-color: var(--primary);
+    color: var(--primary-foreground);
+  }
+
+  .btn-primary:hover {
+    background-color: var(--primary-hover);
+  }
+
+  .btn-primary:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all duration-150 active:scale-95;
+    color: var(--secondary-foreground);
+  }
+
+  .btn-ghost:hover {
+    background-color: var(--secondary);
+    color: var(--foreground);
+  }
+
+  .btn-danger {
+    @apply inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all duration-150 active:scale-95;
+    background-color: var(--danger-soft-bg);
+    color: var(--danger);
+    border: 1px solid var(--danger-soft-border);
+  }
+
+  .btn-danger:hover {
+    background-color: var(--danger-soft-bg-hover);
+  }
+
+  .card {
+    background-color: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+
+  .input-base {
+    background-color: var(--input);
+    border: 1px solid var(--border);
+    border-radius: calc(var(--radius) - 2px);
+    color: var(--foreground);
+    font-size: 0.875rem;
+    padding: 0.375rem 0.625rem;
+    outline: none;
+    transition: border-color 150ms ease;
+  }
+
+  .input-base:focus {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 2px var(--focus-ring-glow);
+  }
+
+  .input-base::placeholder {
+    color: var(--muted-foreground);
+  }
+
+  .select-base {
+    background-color: var(--input);
+    border: 1px solid var(--border);
+    border-radius: calc(var(--radius) - 2px);
+    color: var(--foreground);
+    font-size: 0.875rem;
+    padding: 0.375rem 0.625rem;
+    outline: none;
+    cursor: pointer;
+  }
+
+  .select-base:focus {
+    border-color: var(--primary);
+  }
+
+  .table-header-cell {
+    @apply px-3 py-2.5 text-left text-xs font-medium uppercase tracking-wider whitespace-nowrap;
+    color: var(--muted-foreground);
+    letter-spacing: 0.06em;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .table-cell {
+    @apply px-3 py-2.5 text-sm whitespace-nowrap;
+    color: var(--card-foreground);
+  }
+}
