@@ -401,12 +401,14 @@ export default function AutoApplyPanel() {
         maxTotalJobs: batchLimit,
         searches: [
           {
+            // This panel drives the LinkedIn adapter; other platforms get their own search flows.
+            platform: 'linkedin',
             term: term.trim(),
             location: location.trim(),
             maxPages,
             maxJobs,
             filters: {
-              // The apply bot fills LinkedIn Easy Apply forms only.
+              // easyApply and the filter codes below are LinkedIn-specific.
               easyApply: true,
               jobType: jobType ? [jobType] : [],
               datePosted,

@@ -48,6 +48,44 @@ function preferredExtensionId(): string {
   return EXTENSION_IDS[0];
 }
 
+// The job platforms an adapter can target. LinkedIn is the only one implemented today;
+// the rest are declared so jobs, searches and the UI can be labelled as they are added.
+// Keep this list in step with the adapters shipped in the extension.
+export type JobPlatform =
+  | 'linkedin'
+  | 'indeed'
+  | 'naukri'
+  | 'greenhouse'
+  | 'lever'
+  | 'workday'
+  | 'ashby'
+  | 'smartrecruiters'
+  | 'icims'
+  // Catch-all for the future generic AI form-filler on an unknown site.
+  | 'generic';
+
+// Jobs collected before platform tagging existed, and the current LinkedIn-only extension,
+// carry no platform; treat anything untagged as LinkedIn.
+export const DEFAULT_PLATFORM: JobPlatform = 'linkedin';
+
+export const PLATFORM_LABELS: Record<JobPlatform, string> = {
+  linkedin: 'LinkedIn',
+  indeed: 'Indeed',
+  naukri: 'Naukri',
+  greenhouse: 'Greenhouse',
+  lever: 'Lever',
+  workday: 'Workday',
+  ashby: 'Ashby',
+  smartrecruiters: 'SmartRecruiters',
+  icims: 'iCIMS',
+  generic: 'Other',
+};
+
+/** The platform a job belongs to, defaulting untagged jobs to LinkedIn. */
+export function jobPlatform(job: Pick<CollectedJob, 'platform'>): JobPlatform {
+  return job.platform ?? DEFAULT_PLATFORM;
+}
+
 export interface CollectorFilters {
   easyApply: boolean;
   jobType: string[];
@@ -58,6 +96,8 @@ export interface CollectorFilters {
 }
 
 export interface CollectorSearch {
+  /** Which platform to run this search on. Omitted means LinkedIn (DEFAULT_PLATFORM). */
+  platform?: JobPlatform;
   term: string;
   location: string;
   maxPages: number;
@@ -67,6 +107,8 @@ export interface CollectorSearch {
 
 export interface CollectorConfig {
   maxTotalJobs?: number;
+  /** Default platform for searches that don't set their own. Omitted means LinkedIn. */
+  platform?: JobPlatform;
   searches: CollectorSearch[];
   configuredExperienceYears: number;
   delayMs: number;
@@ -80,6 +122,8 @@ export interface CollectorConfig {
 
 export interface CollectedJob {
   job_id: string;
+  /** Which platform this job came from. Untagged jobs are treated as LinkedIn; use jobPlatform(). */
+  platform?: JobPlatform;
   title: string;
   company: string;
   location: string;
@@ -165,7 +209,7 @@ export type ApplicationStatus =
 
 export interface ApplicationState {
   status: ApplicationStatus;
-  job?: Pick<CollectedJob, 'job_id' | 'title' | 'company' | 'location' | 'url'>;
+  job?: Pick<CollectedJob, 'job_id' | 'platform' | 'title' | 'company' | 'location' | 'url'>;
   questions?: ApplicationQuestion[];
   error?: string;
   updatedAt?: string;
@@ -322,31 +366,50 @@ export function clearApplicationState() {
   return sendToExtension<{ ok: boolean }>({ type: 'CLEAR_APPLICATION' });
 }
 
-export interface LinkedInProfileResult {
+export interface PlatformProfileResult {
   ok: boolean;
+  /** Which platform this profile is for. Older extensions omit it; treat as LinkedIn. */
+  platform?: JobPlatform;
   signedIn?: boolean;
-  /** "https://www.linkedin.com/in/<slug>/" of the member signed in to LinkedIn in this browser. */
+  /** The signed-in member's profile URL on that platform (e.g. a LinkedIn /in/<slug>/ URL). */
   profileUrl?: string;
   error?: string;
 }
 
-/** Reads the profile URL from the browser's LinkedIn session; may open a background tab. */
-export async function getLinkedInProfile() {
-  const response = await sendToExtension<LinkedInProfileResult>(
-    { type: 'GET_LINKEDIN_PROFILE' },
-    45000
-  ).catch((error: Error) => {
-    if (error.message === 'EXTENSION_TIMEOUT')
-      throw new Error(
-        'LinkedIn did not respond. Make sure the JobBuddy extension is up to date and try again.'
-      );
-    throw error;
-  });
+/** @deprecated LinkedIn-shaped alias kept for existing callers; use PlatformProfileResult. */
+export type LinkedInProfileResult = PlatformProfileResult;
+
+/**
+ * Reads the signed-in profile for a platform from the browser session; may open a background tab.
+ * LinkedIn keeps using the original GET_LINKEDIN_PROFILE message so the shipped extension still
+ * works; other platforms use the generic GET_PROFILE that their adapters will answer.
+ */
+export async function getPlatformProfile(
+  platform: JobPlatform = DEFAULT_PLATFORM
+): Promise<PlatformProfileResult> {
+  const label = PLATFORM_LABELS[platform];
+  const message: Record<string, unknown> =
+    platform === 'linkedin' ? { type: 'GET_LINKEDIN_PROFILE' } : { type: 'GET_PROFILE', platform };
+  const response = await sendToExtension<PlatformProfileResult>(message, 45000).catch(
+    (error: Error) => {
+      if (error.message === 'EXTENSION_TIMEOUT')
+        throw new Error(
+          `${label} did not respond. Make sure the JobBuddy extension is up to date and try again.`
+        );
+      throw error;
+    }
+  );
   if (!response || typeof response.signedIn !== 'boolean')
     throw new Error(
-      'This extension version cannot connect LinkedIn. Update or reload JobBuddy from chrome://extensions.'
+      `This extension version cannot connect ${label}. Update or reload JobBuddy from chrome://extensions.`
     );
-  return response;
+  // Guarantee the result is tagged with its platform even when an older extension omits it.
+  return { platform, ...response };
+}
+
+/** Convenience wrapper for the LinkedIn connect flow; see getPlatformProfile. */
+export function getLinkedInProfile(): Promise<PlatformProfileResult> {
+  return getPlatformProfile('linkedin');
 }
 
 export function saveJobMatches(jobs: CollectedJob[]) {
