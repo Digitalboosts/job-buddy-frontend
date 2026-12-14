@@ -38,9 +38,12 @@ import {
   startJobApplication,
   saveJobMatches,
   clearApplicationState,
+  DEFAULT_PLATFORM,
+  PLATFORM_LABELS,
   type ApplicationBackendContext,
   type ApplicationProfile,
   type CollectedJob,
+  type JobPlatform,
   type RunState,
 } from '@/lib/extensionBridge';
 import {
@@ -119,6 +122,9 @@ export default function AutoApplyPanel() {
   const { activeId: profileId } = useResumeProfiles();
   const [term, setTerm] = useState('');
   const [location, setLocation] = useState('');
+  // Which job board to collect from. LinkedIn is fully supported (collect + auto-apply); Indeed
+  // collects jobs for review today (auto-apply is still LinkedIn-only — see autoEnabled below).
+  const [platform, setPlatform] = useState<JobPlatform>(DEFAULT_PLATFORM);
   const [searchPrefs, setSearchPrefs] = useState<SearchPreferences | null>(null);
   const [jobType, setJobType] = useState('F');
   const [datePosted, setDatePosted] = useState('r86400');
@@ -188,7 +194,9 @@ export default function AutoApplyPanel() {
     (subscription.usage.can_apply === 0 || dailyApplicationsLeft(subscription.usage) === 0);
   const applyLimitReached = attempts >= maxApplications || quotaReached;
   const isPaid = subscription.status === 'active';
-  const autoEnabled = isPaid && autoPilot;
+  // Auto-apply drives the platform's apply flow, which only LinkedIn implements today. On other
+  // boards the panel still collects jobs for manual review, but does not auto-apply.
+  const autoEnabled = isPaid && autoPilot && platform === 'linkedin';
   const autoRunning = autoPhase !== 'idle';
 
   useEffect(() => {
@@ -398,28 +406,33 @@ export default function AutoApplyPanel() {
         setDailyLimitNotice({ kind: 'left', left: dailyLeft });
       }
       await runSearch({
+        platform,
         maxTotalJobs: batchLimit,
         searches: [
           {
-            // This panel drives the LinkedIn adapter; other platforms get their own search flows.
-            platform: 'linkedin',
+            platform,
             term: term.trim(),
             location: location.trim(),
             maxPages,
             maxJobs,
-            filters: {
-              // easyApply and the filter codes below are LinkedIn-specific.
-              easyApply: true,
-              jobType: jobType ? [jobType] : [],
-              datePosted,
-              sortBy: 'R',
-              experienceLevel: searchPrefs
-                ? (EXPERIENCE_CODES[searchPrefs.experienceLevel] ?? [])
-                : [],
-              workplaceType: (searchPrefs?.workStyles ?? [])
-                .map((style) => WORK_STYLE_CODES[style])
-                .filter(Boolean),
-            },
+            // easyApply and the filter codes are LinkedIn's filter vocabulary; other boards
+            // (e.g. Indeed) search on term + location only, so they get no filters block.
+            ...(platform === 'linkedin'
+              ? {
+                  filters: {
+                    easyApply: true,
+                    jobType: jobType ? [jobType] : [],
+                    datePosted,
+                    sortBy: 'R',
+                    experienceLevel: searchPrefs
+                      ? (EXPERIENCE_CODES[searchPrefs.experienceLevel] ?? [])
+                      : [],
+                    workplaceType: (searchPrefs?.workStyles ?? [])
+                      .map((style) => WORK_STYLE_CODES[style])
+                      .filter(Boolean),
+                  },
+                }
+              : {}),
           },
         ],
         configuredExperienceYears: experienceYears,
@@ -737,6 +750,33 @@ export default function AutoApplyPanel() {
 
       {/* Search */}
       <div className="px-5 pb-5 sm:px-6">
+        {/* Which job board to collect from */}
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground">Job board</span>
+          <div className="inline-flex rounded-lg border border-border bg-background p-0.5">
+            {(['linkedin', 'indeed'] as JobPlatform[]).map((option) => (
+              <button
+                key={option}
+                type="button"
+                onClick={() => setPlatform(option)}
+                disabled={isRunning}
+                aria-pressed={platform === option}
+                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  platform === option
+                    ? 'bg-primary text-primary-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {PLATFORM_LABELS[option]}
+              </button>
+            ))}
+          </div>
+          {platform !== 'linkedin' && (
+            <span className="text-xs text-muted-foreground">
+              Collects jobs for review · auto-apply is LinkedIn-only for now
+            </span>
+          )}
+        </div>
         <div className="grid grid-cols-1 gap-2 rounded-xl border border-border bg-background p-2 shadow-sm md:grid-cols-[1fr_1fr_auto]">
           <div>
             <label htmlFor="job-title-keyword" className="sr-only">

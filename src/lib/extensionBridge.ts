@@ -102,7 +102,8 @@ export interface CollectorSearch {
   location: string;
   maxPages: number;
   maxJobs: number;
-  filters: CollectorFilters;
+  /** LinkedIn's filter vocabulary. Omitted for boards (e.g. Indeed) that search on term + location. */
+  filters?: CollectorFilters;
 }
 
 export interface CollectorConfig {
