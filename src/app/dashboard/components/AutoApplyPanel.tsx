@@ -103,9 +103,11 @@ const isLowMatch = (job: CollectedJob) =>
 
 // Auto-pilot (paid plans): find -> match -> apply without any further clicks.
 const AUTO_PILOT_KEY = 'jobbuddy_auto_pilot';
-// Opt-in: let the bot press Submit itself. Only Indeed honours it today (LinkedIn always submits).
-// Default OFF, so the bot fills the Indeed form and stops at the review step for the user to submit.
+// Per-platform "let the bot press Submit itself" choice, stored as a map e.g. { linkedin: true,
+// indeed: false }. LinkedIn defaults ON (its proven, hands-off behaviour); Indeed defaults OFF, so
+// the bot fills the form and stops at the review step until the user turns it on.
 const AUTO_SUBMIT_KEY = 'jobbuddy_auto_submit';
+const autoSubmitDefault = (platform: JobPlatform) => platform === 'linkedin';
 // "paused" and "manual": the user took over the LinkedIn form; the application is still open.
 const BUSY_APPLICATION_STATUSES = ['opening', 'filling', 'submitting', 'paused', 'manual'];
 
@@ -119,11 +121,13 @@ function loadAutoPilot() {
   }
 }
 
-function loadAutoSubmit() {
+function loadAutoSubmitMap(): Record<string, boolean> {
   try {
-    return window.localStorage.getItem(AUTO_SUBMIT_KEY) === 'on';
+    const raw = window.localStorage.getItem(AUTO_SUBMIT_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
-    return false;
+    return {};
   }
 }
 
@@ -176,7 +180,7 @@ export default function AutoApplyPanel() {
   const [paywallReason, setPaywallReason] = useState('');
   const [applicationStatus, setApplicationStatus] = useState('');
   const [autoPilot, setAutoPilot] = useState(true);
-  const [autoSubmit, setAutoSubmit] = useState(false);
+  const [autoSubmitMap, setAutoSubmitMap] = useState<Record<string, boolean>>({});
   const [autoPhase, setAutoPhase] = useState<AutoPhase>('idle');
   const autoSawRun = useRef(false);
   const autoTried = useRef<Set<string>>(new Set());
@@ -210,10 +214,12 @@ export default function AutoApplyPanel() {
   // boards the panel still collects jobs for manual review, but does not auto-apply.
   const autoEnabled = isPaid && autoPilot && platform === 'linkedin';
   const autoRunning = autoPhase !== 'idle';
+  // Whether the bot may press Submit for the currently selected board (per-platform default).
+  const autoSubmit = autoSubmitMap[platform] ?? autoSubmitDefault(platform);
 
   useEffect(() => {
     setAutoPilot(loadAutoPilot());
-    setAutoSubmit(loadAutoSubmit());
+    setAutoSubmitMap(loadAutoSubmitMap());
   }, []);
 
   const toggleAutoPilot = () => {
@@ -228,13 +234,15 @@ export default function AutoApplyPanel() {
   };
 
   const toggleAutoSubmit = () => {
-    setAutoSubmit((value) => {
+    setAutoSubmitMap((map) => {
+      const current = map[platform] ?? autoSubmitDefault(platform);
+      const next = { ...map, [platform]: !current };
       try {
-        window.localStorage.setItem(AUTO_SUBMIT_KEY, value ? 'off' : 'on');
+        window.localStorage.setItem(AUTO_SUBMIT_KEY, JSON.stringify(next));
       } catch {
         // The toggle still works for this visit when storage is blocked.
       }
-      return !value;
+      return next;
     });
   };
 
@@ -802,36 +810,34 @@ export default function AutoApplyPanel() {
             </span>
           )}
         </div>
-        {/* Indeed-only: let the bot press Submit itself, or stop at review (default). LinkedIn
-            always submits, so this toggle has no effect there and is hidden. */}
-        {platform === 'indeed' && (
-          <div className="mb-2 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoSubmit}
-              onClick={toggleAutoSubmit}
-              disabled={isRunning}
-              title="On: the bot submits Indeed applications itself. Off: it fills the form and stops at the review step for you to submit."
-              className="flex h-8 items-center gap-2 rounded-full border border-primary/30 bg-primary/5 px-3 text-xs font-medium text-primary disabled:opacity-60"
+        {/* Let the bot press Submit itself, or fill the form and stop at the review step. The
+            choice is remembered per board (LinkedIn defaults on, Indeed off). */}
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoSubmit}
+            onClick={toggleAutoSubmit}
+            disabled={isRunning}
+            title={`On: the bot submits ${PLATFORM_LABELS[platform]} applications itself. Off: it fills the form and stops at the review step for you to submit.`}
+            className="flex h-8 items-center gap-2 rounded-full border border-primary/30 bg-primary/5 px-3 text-xs font-medium text-primary disabled:opacity-60"
+          >
+            <span
+              className={`relative h-4 w-7 rounded-full transition-colors ${autoSubmit ? 'bg-primary' : 'bg-muted-foreground/30'}`}
             >
               <span
-                className={`relative h-4 w-7 rounded-full transition-colors ${autoSubmit ? 'bg-primary' : 'bg-muted-foreground/30'}`}
-              >
-                <span
-                  className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all ${autoSubmit ? 'left-3.5' : 'left-0.5'}`}
-                />
-              </span>
-              <Send size={12} />
-              Auto-submit
-            </button>
-            <span className="text-xs text-muted-foreground">
-              {autoSubmit
-                ? 'The bot will submit Indeed applications for you.'
-                : 'The bot fills the Indeed form and stops at review for you to submit.'}
+                className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all ${autoSubmit ? 'left-3.5' : 'left-0.5'}`}
+              />
             </span>
-          </div>
-        )}
+            <Send size={12} />
+            Auto-submit
+          </button>
+          <span className="text-xs text-muted-foreground">
+            {autoSubmit
+              ? `The bot will submit ${PLATFORM_LABELS[platform]} applications for you.`
+              : `The bot fills the ${PLATFORM_LABELS[platform]} form and stops at review for you to submit.`}
+          </span>
+        </div>
         <div className="grid grid-cols-1 gap-2 rounded-xl border border-border bg-background p-2 shadow-sm md:grid-cols-[1fr_1fr_auto]">
           <div>
             <label htmlFor="job-title-keyword" className="sr-only">
