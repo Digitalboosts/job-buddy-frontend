@@ -103,6 +103,9 @@ const isLowMatch = (job: CollectedJob) =>
 
 // Auto-pilot (paid plans): find -> match -> apply without any further clicks.
 const AUTO_PILOT_KEY = 'jobbuddy_auto_pilot';
+// Opt-in: let the bot press Submit itself. Only Indeed honours it today (LinkedIn always submits).
+// Default OFF, so the bot fills the Indeed form and stops at the review step for the user to submit.
+const AUTO_SUBMIT_KEY = 'jobbuddy_auto_submit';
 // "paused" and "manual": the user took over the LinkedIn form; the application is still open.
 const BUSY_APPLICATION_STATUSES = ['opening', 'filling', 'submitting', 'paused', 'manual'];
 
@@ -113,6 +116,14 @@ function loadAutoPilot() {
     return window.localStorage.getItem(AUTO_PILOT_KEY) !== 'off';
   } catch {
     return true;
+  }
+}
+
+function loadAutoSubmit() {
+  try {
+    return window.localStorage.getItem(AUTO_SUBMIT_KEY) === 'on';
+  } catch {
+    return false;
   }
 }
 
@@ -165,6 +176,7 @@ export default function AutoApplyPanel() {
   const [paywallReason, setPaywallReason] = useState('');
   const [applicationStatus, setApplicationStatus] = useState('');
   const [autoPilot, setAutoPilot] = useState(true);
+  const [autoSubmit, setAutoSubmit] = useState(false);
   const [autoPhase, setAutoPhase] = useState<AutoPhase>('idle');
   const autoSawRun = useRef(false);
   const autoTried = useRef<Set<string>>(new Set());
@@ -201,12 +213,24 @@ export default function AutoApplyPanel() {
 
   useEffect(() => {
     setAutoPilot(loadAutoPilot());
+    setAutoSubmit(loadAutoSubmit());
   }, []);
 
   const toggleAutoPilot = () => {
     setAutoPilot((value) => {
       try {
         window.localStorage.setItem(AUTO_PILOT_KEY, value ? 'off' : 'on');
+      } catch {
+        // The toggle still works for this visit when storage is blocked.
+      }
+      return !value;
+    });
+  };
+
+  const toggleAutoSubmit = () => {
+    setAutoSubmit((value) => {
+      try {
+        window.localStorage.setItem(AUTO_SUBMIT_KEY, value ? 'off' : 'on');
       } catch {
         // The toggle still works for this visit when storage is blocked.
       }
@@ -559,7 +583,8 @@ export default function AutoApplyPanel() {
         job,
         buildApplicationProfile(),
         buildApplicationBackend(),
-        maxApplications
+        maxApplications,
+        autoSubmit
       );
       // Drop polls sent before the bot started so auto-pilot can't start a second job.
       stateRevision.current++;
@@ -777,6 +802,36 @@ export default function AutoApplyPanel() {
             </span>
           )}
         </div>
+        {/* Indeed-only: let the bot press Submit itself, or stop at review (default). LinkedIn
+            always submits, so this toggle has no effect there and is hidden. */}
+        {platform === 'indeed' && (
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoSubmit}
+              onClick={toggleAutoSubmit}
+              disabled={isRunning}
+              title="On: the bot submits Indeed applications itself. Off: it fills the form and stops at the review step for you to submit."
+              className="flex h-8 items-center gap-2 rounded-full border border-primary/30 bg-primary/5 px-3 text-xs font-medium text-primary disabled:opacity-60"
+            >
+              <span
+                className={`relative h-4 w-7 rounded-full transition-colors ${autoSubmit ? 'bg-primary' : 'bg-muted-foreground/30'}`}
+              >
+                <span
+                  className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all ${autoSubmit ? 'left-3.5' : 'left-0.5'}`}
+                />
+              </span>
+              <Send size={12} />
+              Auto-submit
+            </button>
+            <span className="text-xs text-muted-foreground">
+              {autoSubmit
+                ? 'The bot will submit Indeed applications for you.'
+                : 'The bot fills the Indeed form and stops at review for you to submit.'}
+            </span>
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-2 rounded-xl border border-border bg-background p-2 shadow-sm md:grid-cols-[1fr_1fr_auto]">
           <div>
             <label htmlFor="job-title-keyword" className="sr-only">

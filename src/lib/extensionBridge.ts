@@ -348,10 +348,15 @@ export function startJobApplication(
   job: CollectedJob,
   profile: ApplicationProfile,
   backend?: ApplicationBackendContext,
-  maxApplications?: number
+  maxApplications?: number,
+  /**
+   * Let the bot press Submit itself. Only Indeed's adapter honours it today (LinkedIn always
+   * submits); defaults to false, so the bot fills the form and stops at the review step.
+   */
+  allowSubmit?: boolean
 ) {
   return sendToExtension<{ ok: boolean; applicationState?: ApplicationState }>(
-    { type: 'START_APPLY', job, profile, backend, maxApplications },
+    { type: 'START_APPLY', job, profile, backend, maxApplications, allowSubmit },
     15000
   );
 }
