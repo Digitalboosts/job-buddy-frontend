@@ -882,6 +882,7 @@ function Footer() {
           <Link href={START_URL}>Start for free</Link>
           <Link href="/login">Log in</Link>
           <Link href="/privacy-policy">Privacy policy</Link>
+          <Link href="/terms">Terms of service</Link>
         </div>
       </div>
       <div className={styles.footerBottom}>

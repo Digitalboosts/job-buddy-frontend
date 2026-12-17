@@ -38,9 +38,12 @@ import {
   startJobApplication,
   saveJobMatches,
   clearApplicationState,
+  DEFAULT_PLATFORM,
+  PLATFORM_LABELS,
   type ApplicationBackendContext,
   type ApplicationProfile,
   type CollectedJob,
+  type JobPlatform,
   type RunState,
 } from '@/lib/extensionBridge';
 import {
@@ -100,8 +103,33 @@ const isLowMatch = (job: CollectedJob) =>
 
 // Auto-pilot (paid plans): find -> match -> apply without any further clicks.
 const AUTO_PILOT_KEY = 'jobbuddy_auto_pilot';
+// Per-platform "let the bot press Submit itself" choice, stored as a map e.g. { linkedin: true,
+// indeed: false }. LinkedIn defaults ON (its proven, hands-off behaviour); Indeed defaults OFF, so
+// the bot fills the form and stops at the review step until the user turns it on.
+const AUTO_SUBMIT_KEY = 'jobbuddy_auto_submit';
+const autoSubmitDefault = (platform: JobPlatform) => platform === 'linkedin';
 // "paused" and "manual": the user took over the LinkedIn form; the application is still open.
 const BUSY_APPLICATION_STATUSES = ['opening', 'filling', 'submitting', 'paused', 'manual'];
+
+// Some jobs end with application_status 'error' but aren't real failures — the bot cleanly handed
+// the job back for the user to finish (it applies on the company site / needs an Indeed resume, or
+// the bot reached a step it won't complete on its own). We show those as "needs you", not red
+// "Apply failed". These phrases must stay in sync with the reason strings the extension emits
+// (jobbuddy-extension/content-indeed.js and content.js).
+const MANUAL_HANDBACK_HINTS = [
+  "can't be auto-applied",
+  'company site',
+  'auto-submit is off',
+  'submit it yourself',
+  'apply manually',
+  'finish it on indeed',
+  "answer-bank couldn't provide",
+  'please answer it on indeed',
+];
+const isManualHandback = (failure: string) => {
+  const text = failure.toLowerCase();
+  return MANUAL_HANDBACK_HINTS.some((hint) => text.includes(hint));
+};
 
 type AutoPhase = 'idle' | 'collecting' | 'matching' | 'applying';
 
@@ -113,12 +141,28 @@ function loadAutoPilot() {
   }
 }
 
+function loadAutoSubmitMap(): Record<string, boolean> {
+  try {
+    const raw = window.localStorage.getItem(AUTO_SUBMIT_KEY);
+    if (!raw) return {};
+    // Back-compat: the key used to hold a plain 'on'/'off' string for an Indeed-only toggle.
+    if (raw === 'on' || raw === 'off') return { indeed: raw === 'on' };
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 export default function AutoApplyPanel() {
   // The selected resume profile; its id goes to every resume-based API and to the extension.
   const resume = useActiveResume();
   const { activeId: profileId } = useResumeProfiles();
   const [term, setTerm] = useState('');
   const [location, setLocation] = useState('');
+  // Which job board to collect from. LinkedIn is fully supported (collect + auto-apply); Indeed
+  // collects jobs for review today (auto-apply is still LinkedIn-only — see autoEnabled below).
+  const [platform, setPlatform] = useState<JobPlatform>(DEFAULT_PLATFORM);
   const [searchPrefs, setSearchPrefs] = useState<SearchPreferences | null>(null);
   const [jobType, setJobType] = useState('F');
   const [datePosted, setDatePosted] = useState('r86400');
@@ -159,6 +203,7 @@ export default function AutoApplyPanel() {
   const [paywallReason, setPaywallReason] = useState('');
   const [applicationStatus, setApplicationStatus] = useState('');
   const [autoPilot, setAutoPilot] = useState(true);
+  const [autoSubmitMap, setAutoSubmitMap] = useState<Record<string, boolean>>({});
   const [autoPhase, setAutoPhase] = useState<AutoPhase>('idle');
   const autoSawRun = useRef(false);
   const autoTried = useRef<Set<string>>(new Set());
@@ -188,11 +233,24 @@ export default function AutoApplyPanel() {
     (subscription.usage.can_apply === 0 || dailyApplicationsLeft(subscription.usage) === 0);
   const applyLimitReached = attempts >= maxApplications || quotaReached;
   const isPaid = subscription.status === 'active';
-  const autoEnabled = isPaid && autoPilot;
+  // Auto-apply drives the platform's apply flow, which only LinkedIn implements today. On other
+  // boards the panel still collects jobs for manual review, but does not auto-apply.
+  const autoEnabled = isPaid && autoPilot && platform === 'linkedin';
   const autoRunning = autoPhase !== 'idle';
+  // Whether the bot may press Submit for the currently selected board (per-platform default).
+  const autoSubmit = autoSubmitMap[platform] ?? autoSubmitDefault(platform);
 
   useEffect(() => {
     setAutoPilot(loadAutoPilot());
+    const saved = loadAutoSubmitMap();
+    setAutoSubmitMap(saved);
+    // Persist the normalized map so the stored value always matches what's shown and never reverts
+    // to a default once set — including upgrading the old 'on'/'off' format to the per-board map.
+    try {
+      window.localStorage.setItem(AUTO_SUBMIT_KEY, JSON.stringify(saved));
+    } catch {
+      // Non-fatal: the toggle still works for this visit when storage is blocked.
+    }
   }, []);
 
   const toggleAutoPilot = () => {
@@ -203,6 +261,19 @@ export default function AutoApplyPanel() {
         // The toggle still works for this visit when storage is blocked.
       }
       return !value;
+    });
+  };
+
+  const toggleAutoSubmit = () => {
+    setAutoSubmitMap((map) => {
+      const current = map[platform] ?? autoSubmitDefault(platform);
+      const next = { ...map, [platform]: !current };
+      try {
+        window.localStorage.setItem(AUTO_SUBMIT_KEY, JSON.stringify(next));
+      } catch {
+        // The toggle still works for this visit when storage is blocked.
+      }
+      return next;
     });
   };
 
@@ -398,26 +469,33 @@ export default function AutoApplyPanel() {
         setDailyLimitNotice({ kind: 'left', left: dailyLeft });
       }
       await runSearch({
+        platform,
         maxTotalJobs: batchLimit,
         searches: [
           {
+            platform,
             term: term.trim(),
             location: location.trim(),
             maxPages,
             maxJobs,
-            filters: {
-              // The apply bot fills LinkedIn Easy Apply forms only.
-              easyApply: true,
-              jobType: jobType ? [jobType] : [],
-              datePosted,
-              sortBy: 'R',
-              experienceLevel: searchPrefs
-                ? (EXPERIENCE_CODES[searchPrefs.experienceLevel] ?? [])
-                : [],
-              workplaceType: (searchPrefs?.workStyles ?? [])
-                .map((style) => WORK_STYLE_CODES[style])
-                .filter(Boolean),
-            },
+            // easyApply and the filter codes are LinkedIn's filter vocabulary; other boards
+            // (e.g. Indeed) search on term + location only, so they get no filters block.
+            ...(platform === 'linkedin'
+              ? {
+                  filters: {
+                    easyApply: true,
+                    jobType: jobType ? [jobType] : [],
+                    datePosted,
+                    sortBy: 'R',
+                    experienceLevel: searchPrefs
+                      ? (EXPERIENCE_CODES[searchPrefs.experienceLevel] ?? [])
+                      : [],
+                    workplaceType: (searchPrefs?.workStyles ?? [])
+                      .map((style) => WORK_STYLE_CODES[style])
+                      .filter(Boolean),
+                  },
+                }
+              : {}),
           },
         ],
         configuredExperienceYears: experienceYears,
@@ -544,7 +622,8 @@ export default function AutoApplyPanel() {
         job,
         buildApplicationProfile(),
         buildApplicationBackend(),
-        maxApplications
+        maxApplications,
+        autoSubmit
       );
       // Drop polls sent before the bot started so auto-pilot can't start a second job.
       stateRevision.current++;
@@ -617,8 +696,20 @@ export default function AutoApplyPanel() {
           .find((job) => job.url && !job.application_status && !autoTried.current.has(job.job_id));
         if (applyLimitReached || !next) {
           const applied = jobs.filter((job) => job.application_status === 'submitted').length;
+          // Jobs the bot cleanly handed back (apply on the company site, etc.) aren't failures —
+          // call them out separately so "applied to N" doesn't look like the rest were lost.
+          const manual = jobs.filter(
+            (job) =>
+              job.application_status === 'error' &&
+              isManualHandback(
+                typeof job.application_error === 'string' ? job.application_error : ''
+              )
+          ).length;
           finishAutoPilot(
             `Auto-pilot finished: applied to ${applied} job${applied === 1 ? '' : 's'}.` +
+              (manual > 0
+                ? ` ${manual} need${manual === 1 ? 's' : ''} you to finish on the job site.`
+                : '') +
               (quotaReached && 'usage' in subscription
                 ? ` ${limitReachedMessage(subscription.usage)}`
                 : '')
@@ -735,6 +826,61 @@ export default function AutoApplyPanel() {
 
       {/* Search */}
       <div className="px-5 pb-5 sm:px-6">
+        {/* Which job board to collect from */}
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground">Job board</span>
+          <div className="inline-flex rounded-lg border border-border bg-background p-0.5">
+            {(['linkedin', 'indeed'] as JobPlatform[]).map((option) => (
+              <button
+                key={option}
+                type="button"
+                onClick={() => setPlatform(option)}
+                disabled={isRunning}
+                aria-pressed={platform === option}
+                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  platform === option
+                    ? 'bg-primary text-primary-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {PLATFORM_LABELS[option]}
+              </button>
+            ))}
+          </div>
+          {platform !== 'linkedin' && (
+            <span className="text-xs text-muted-foreground">
+              Collects jobs for review · auto-apply is LinkedIn-only for now
+            </span>
+          )}
+        </div>
+        {/* Let the bot press Submit itself, or fill the form and stop at the review step. The
+            choice is remembered per board (LinkedIn defaults on, Indeed off). */}
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoSubmit}
+            onClick={toggleAutoSubmit}
+            disabled={isRunning}
+            title={`On: the bot submits ${PLATFORM_LABELS[platform]} applications itself. Off: it fills the form and stops at the review step for you to submit.`}
+            className="flex h-8 items-center gap-2 rounded-full border border-primary/30 bg-primary/5 px-3 text-xs font-medium text-primary disabled:opacity-60"
+          >
+            <span
+              className={`relative h-4 w-7 rounded-full transition-colors ${autoSubmit ? 'bg-primary' : 'bg-muted-foreground/30'}`}
+            >
+              <span
+                className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all ${autoSubmit ? 'left-3.5' : 'left-0.5'}`}
+              />
+            </span>
+            <Send size={12} />
+            Auto-submit
+          </button>
+          <span className="text-xs text-muted-foreground">
+            {autoSubmit
+              ? `The bot will submit ${PLATFORM_LABELS[platform]} applications for you.`
+              : `The bot fills the ${PLATFORM_LABELS[platform]} form and stops at review for you to submit.`}
+          </span>
+        </div>
         <div className="grid grid-cols-1 gap-2 rounded-xl border border-border bg-background p-2 shadow-sm md:grid-cols-[1fr_1fr_auto]">
           <div>
             <label htmlFor="job-title-keyword" className="sr-only">
@@ -1062,9 +1208,14 @@ export default function AutoApplyPanel() {
               {visibleJobs.map((job) => {
                 const score = job.match?.score ?? null;
                 const status = job.application_status as string | undefined;
-                const failed = status === 'error';
                 const failure =
                   typeof job.application_error === 'string' ? job.application_error : '';
+                // An 'error' status is either a real failure (retry) or a clean hand-back for the
+                // user to finish on the job site (open it) — show them very differently.
+                const manualHandback = status === 'error' && isManualHandback(failure);
+                const failed = status === 'error' && !manualHandback;
+                // Both kinds of 'error' can be retried (a hand-back offers Open *and* Retry).
+                const retryable = status === 'error';
                 const strong = score != null && score >= 70;
                 const applyDisabled =
                   autoRunning ||
@@ -1075,8 +1226,8 @@ export default function AutoApplyPanel() {
                   Boolean(applyingJobId) ||
                   !job.url ||
                   score == null ||
-                  (Boolean(status) && !failed) ||
-                  (failed ? quotaReached : applyLimitReached);
+                  (Boolean(status) && !retryable) ||
+                  (retryable ? quotaReached : applyLimitReached);
                 return (
                   <li
                     key={job.job_id}
@@ -1129,6 +1280,17 @@ export default function AutoApplyPanel() {
                           </span>
                         </p>
                       )}
+                      {manualHandback && (
+                        <p
+                          className="mt-1 flex min-w-0 items-center gap-1 text-2xs text-warning"
+                          title={failure || undefined}
+                        >
+                          <Hand size={11} className="flex-shrink-0" />
+                          <span className="truncate">
+                            {failure || 'Finish this one on the job site yourself.'}
+                          </span>
+                        </p>
+                      )}
                     </div>
                     <div className="flex-shrink-0">
                       {failed ? (
@@ -1150,6 +1312,37 @@ export default function AutoApplyPanel() {
                           )}
                           Retry
                         </button>
+                      ) : manualHandback ? (
+                        <div className="flex items-center gap-2">
+                          <a
+                            href={job.url || '#'}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Open this job to finish applying yourself"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-xs font-semibold text-warning transition-colors hover:bg-warning/10"
+                          >
+                            <ExternalLink size={13} />
+                            Open
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => requestApplyJob(job)}
+                            disabled={applyDisabled}
+                            title={
+                              quotaReached && 'usage' in subscription
+                                ? limitReachedMessage(subscription.usage)
+                                : 'Let the bot try this job again'
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            {applyingJobId === job.job_id ? (
+                              <Loader2 size={13} className="animate-spin" />
+                            ) : (
+                              <RotateCcw size={13} />
+                            )}
+                            Retry
+                          </button>
+                        </div>
                       ) : status ? (
                         <JobStatusBadge status={status} />
                       ) : (

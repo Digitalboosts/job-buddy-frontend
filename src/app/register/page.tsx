@@ -282,6 +282,8 @@ export default function RegisterPage() {
               <Link href="/">Back to home</Link>
               <span aria-hidden="true">·</span>
               <Link href="/privacy-policy">Privacy policy</Link>
+              <span aria-hidden="true">·</span>
+              <Link href="/terms">Terms of service</Link>
             </div>
           </div>
         </section>
