@@ -111,6 +111,26 @@ const autoSubmitDefault = (platform: JobPlatform) => platform === 'linkedin';
 // "paused" and "manual": the user took over the LinkedIn form; the application is still open.
 const BUSY_APPLICATION_STATUSES = ['opening', 'filling', 'submitting', 'paused', 'manual'];
 
+// Some jobs end with application_status 'error' but aren't real failures — the bot cleanly handed
+// the job back for the user to finish (it applies on the company site / needs an Indeed resume, or
+// the bot reached a step it won't complete on its own). We show those as "needs you", not red
+// "Apply failed". These phrases must stay in sync with the reason strings the extension emits
+// (jobbuddy-extension/content-indeed.js and content.js).
+const MANUAL_HANDBACK_HINTS = [
+  "can't be auto-applied",
+  'company site',
+  'auto-submit is off',
+  'submit it yourself',
+  'apply manually',
+  'finish it on indeed',
+  "answer-bank couldn't provide",
+  'please answer it on indeed',
+];
+const isManualHandback = (failure: string) => {
+  const text = failure.toLowerCase();
+  return MANUAL_HANDBACK_HINTS.some((hint) => text.includes(hint));
+};
+
 type AutoPhase = 'idle' | 'collecting' | 'matching' | 'applying';
 
 function loadAutoPilot() {
@@ -676,8 +696,20 @@ export default function AutoApplyPanel() {
           .find((job) => job.url && !job.application_status && !autoTried.current.has(job.job_id));
         if (applyLimitReached || !next) {
           const applied = jobs.filter((job) => job.application_status === 'submitted').length;
+          // Jobs the bot cleanly handed back (apply on the company site, etc.) aren't failures —
+          // call them out separately so "applied to N" doesn't look like the rest were lost.
+          const manual = jobs.filter(
+            (job) =>
+              job.application_status === 'error' &&
+              isManualHandback(
+                typeof job.application_error === 'string' ? job.application_error : ''
+              )
+          ).length;
           finishAutoPilot(
             `Auto-pilot finished: applied to ${applied} job${applied === 1 ? '' : 's'}.` +
+              (manual > 0
+                ? ` ${manual} need${manual === 1 ? 's' : ''} you to finish on the job site.`
+                : '') +
               (quotaReached && 'usage' in subscription
                 ? ` ${limitReachedMessage(subscription.usage)}`
                 : '')
@@ -1176,9 +1208,12 @@ export default function AutoApplyPanel() {
               {visibleJobs.map((job) => {
                 const score = job.match?.score ?? null;
                 const status = job.application_status as string | undefined;
-                const failed = status === 'error';
                 const failure =
                   typeof job.application_error === 'string' ? job.application_error : '';
+                // An 'error' status is either a real failure (retry) or a clean hand-back for the
+                // user to finish on the job site (open it) — show them very differently.
+                const manualHandback = status === 'error' && isManualHandback(failure);
+                const failed = status === 'error' && !manualHandback;
                 const strong = score != null && score >= 70;
                 const applyDisabled =
                   autoRunning ||
@@ -1243,6 +1278,17 @@ export default function AutoApplyPanel() {
                           </span>
                         </p>
                       )}
+                      {manualHandback && (
+                        <p
+                          className="mt-1 flex min-w-0 items-center gap-1 text-2xs text-warning"
+                          title={failure || undefined}
+                        >
+                          <Hand size={11} className="flex-shrink-0" />
+                          <span className="truncate">
+                            {failure || 'Finish this one on the job site yourself.'}
+                          </span>
+                        </p>
+                      )}
                     </div>
                     <div className="flex-shrink-0">
                       {failed ? (
@@ -1264,6 +1310,17 @@ export default function AutoApplyPanel() {
                           )}
                           Retry
                         </button>
+                      ) : manualHandback ? (
+                        <a
+                          href={job.url || '#'}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Open this job to finish applying yourself"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-warning/30 bg-warning/5 px-4 py-2 text-xs font-semibold text-warning transition-colors hover:bg-warning/10"
+                        >
+                          <ExternalLink size={13} />
+                          Open
+                        </a>
                       ) : status ? (
                         <JobStatusBadge status={status} />
                       ) : (
