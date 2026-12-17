@@ -222,7 +222,15 @@ export default function AutoApplyPanel() {
 
   useEffect(() => {
     setAutoPilot(loadAutoPilot());
-    setAutoSubmitMap(loadAutoSubmitMap());
+    const saved = loadAutoSubmitMap();
+    setAutoSubmitMap(saved);
+    // Persist the normalized map so the stored value always matches what's shown and never reverts
+    // to a default once set — including upgrading the old 'on'/'off' format to the per-board map.
+    try {
+      window.localStorage.setItem(AUTO_SUBMIT_KEY, JSON.stringify(saved));
+    } catch {
+      // Non-fatal: the toggle still works for this visit when storage is blocked.
+    }
   }, []);
 
   const toggleAutoPilot = () => {
