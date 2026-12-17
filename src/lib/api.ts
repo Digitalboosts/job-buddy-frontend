@@ -349,6 +349,106 @@ export function matchJobs(jobs: MatchableJob[], profileId?: number | null) {
   );
 }
 
+// ---------------------------------------------------------------------------------------------
+// Server-side job search: GET /jobs/search/. Unlike the extension flow, these jobs come from the
+// backend's configured providers (not the Chrome extension) and are mostly external career-page
+// URLs. A `job_id` here can be sent to /jobs/match/ and /jobs/applied/ like any other job.
+
+export interface JobCompanyDetails {
+  domain?: string;
+  website?: string;
+  logo?: string;
+  linkedin_url?: string;
+  industry?: string;
+}
+
+export interface JobSalary {
+  min: number | null;
+  max: number | null;
+  currency: string | null;
+  period: string | null;
+}
+
+export interface JobSource {
+  source: string;
+  provider: string;
+  url: string;
+}
+
+export interface SearchedJob {
+  job_id: string;
+  title: string;
+  company: string;
+  company_details?: JobCompanyDetails;
+  location: string;
+  city?: string;
+  state?: string;
+  country_code?: string;
+  url: string;
+  description?: string;
+  salary?: JobSalary | null;
+  seniority?: string;
+  /** Usually [min, max] years of experience. */
+  experience?: number[] | null;
+  employment_types?: string[];
+  is_remote?: boolean;
+  is_hybrid?: boolean;
+  technologies?: string[];
+  status?: string;
+  posted_at?: string | null;
+  sources?: JobSource[];
+  /** Added by /jobs/match/ after scoring against a resume. */
+  match?: MatchInfo | null;
+  [key: string]: unknown;
+}
+
+export interface JobSearchMeta {
+  role: string;
+  city: string;
+  country: string;
+  /** true when answered from the 24h cache rather than freshly fetched from providers. */
+  cached: boolean;
+  fetched_at: string | null;
+}
+
+export interface JobSearchResponse {
+  search: JobSearchMeta;
+  jobs: SearchedJob[];
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
+}
+
+export interface JobSearchParams {
+  /** Required. */
+  role: string;
+  city?: string;
+  /** 2-letter country code; the backend defaults to 'in'. */
+  country?: string;
+  page?: number;
+  /** 1 to 100; the backend defaults to 20. */
+  page_size?: number;
+}
+
+/**
+ * Searches jobs across the backend's configured providers. The first search for a role + city
+ * fetches and saves the jobs; repeats within JOB_SEARCH_CACHE_HOURS are served from the database.
+ */
+export function searchJobs(params: JobSearchParams) {
+  const query = new URLSearchParams();
+  query.set('role', params.role.trim());
+  if (params.city?.trim()) query.set('city', params.city.trim());
+  if (params.country?.trim()) query.set('country', params.country.trim().toLowerCase());
+  if (params.page && params.page > 0) query.set('page', String(params.page));
+  if (params.page_size && params.page_size > 0) query.set('page_size', String(params.page_size));
+  return apiFetch<JobSearchResponse>(
+    `/jobs/search/?${query.toString()}`,
+    { method: 'GET', cache: 'no-store' },
+    true
+  );
+}
+
 export interface CoverLetterJob {
   title?: string;
   company?: string;
@@ -535,6 +635,63 @@ export function activateSubscription(payment: RazorpayPaymentResult) {
   return apiFetch<{ message: string; subscription: SubscriptionInfo }>(
     '/subscription/subscribe/',
     { method: 'POST', body: JSON.stringify(payment) },
+    true
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gmail tracking: read-only access to surface the user's job-related emails. The OAuth consent
+// happens as a full-page redirect to Google and back to the settings page (see /settings); the
+// frontend never receives or stores Google tokens. 401 means the JobBuddy login expired (handled
+// by apiFetch); Gmail-specific problems use 403 (reconnect), 404 (not connected), 502 (Gmail
+// failed) and 503 (not configured), surfaced as ApiError.status for the caller to branch on.
+
+export interface GmailStatus {
+  connected: boolean;
+  email: string | null;
+  connected_at: string | null;
+}
+
+export interface GmailMessage {
+  id: string;
+  subject: string;
+  sender: string;
+  /** Raw Date header, as the sender wrote it; for display only. */
+  date: string;
+  /** When Gmail received it; use for sorting/formatting. */
+  received_at: string | null;
+  /** Short plain-text preview — render as text, never as HTML. */
+  snippet: string;
+}
+
+export interface GmailMessagesResponse {
+  email: string;
+  messages: GmailMessage[];
+  count: number;
+}
+
+/** Returns Google's consent-page URL; the frontend then does window.location.href = it. */
+export function connectGmail() {
+  return apiFetch<{ authorization_url: string }>('/gmail/connect/', { method: 'POST' }, true);
+}
+
+export function getGmailStatus() {
+  return apiFetch<GmailStatus>('/gmail/status/', { method: 'GET', cache: 'no-store' }, true);
+}
+
+/** Up to 10 job-related emails from the last 30 days, newest first. Can take a few seconds. */
+export function getGmailMessages() {
+  return apiFetch<GmailMessagesResponse>(
+    '/gmail/messages/',
+    { method: 'GET', cache: 'no-store' },
+    true
+  );
+}
+
+export function disconnectGmail() {
+  return apiFetch<{ connected: boolean; message: string }>(
+    '/gmail/disconnect/',
+    { method: 'POST' },
     true
   );
 }
