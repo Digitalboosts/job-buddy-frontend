@@ -1214,6 +1214,8 @@ export default function AutoApplyPanel() {
                 // user to finish on the job site (open it) — show them very differently.
                 const manualHandback = status === 'error' && isManualHandback(failure);
                 const failed = status === 'error' && !manualHandback;
+                // Both kinds of 'error' can be retried (a hand-back offers Open *and* Retry).
+                const retryable = status === 'error';
                 const strong = score != null && score >= 70;
                 const applyDisabled =
                   autoRunning ||
@@ -1224,8 +1226,8 @@ export default function AutoApplyPanel() {
                   Boolean(applyingJobId) ||
                   !job.url ||
                   score == null ||
-                  (Boolean(status) && !failed) ||
-                  (failed ? quotaReached : applyLimitReached);
+                  (Boolean(status) && !retryable) ||
+                  (retryable ? quotaReached : applyLimitReached);
                 return (
                   <li
                     key={job.job_id}
@@ -1311,16 +1313,36 @@ export default function AutoApplyPanel() {
                           Retry
                         </button>
                       ) : manualHandback ? (
-                        <a
-                          href={job.url || '#'}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          title="Open this job to finish applying yourself"
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-warning/30 bg-warning/5 px-4 py-2 text-xs font-semibold text-warning transition-colors hover:bg-warning/10"
-                        >
-                          <ExternalLink size={13} />
-                          Open
-                        </a>
+                        <div className="flex items-center gap-2">
+                          <a
+                            href={job.url || '#'}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Open this job to finish applying yourself"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-xs font-semibold text-warning transition-colors hover:bg-warning/10"
+                          >
+                            <ExternalLink size={13} />
+                            Open
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => requestApplyJob(job)}
+                            disabled={applyDisabled}
+                            title={
+                              quotaReached && 'usage' in subscription
+                                ? limitReachedMessage(subscription.usage)
+                                : 'Let the bot try this job again'
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            {applyingJobId === job.job_id ? (
+                              <Loader2 size={13} className="animate-spin" />
+                            ) : (
+                              <RotateCcw size={13} />
+                            )}
+                            Retry
+                          </button>
+                        </div>
                       ) : status ? (
                         <JobStatusBadge status={status} />
                       ) : (
