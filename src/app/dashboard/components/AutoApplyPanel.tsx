@@ -124,7 +124,10 @@ function loadAutoPilot() {
 function loadAutoSubmitMap(): Record<string, boolean> {
   try {
     const raw = window.localStorage.getItem(AUTO_SUBMIT_KEY);
-    const parsed = raw ? JSON.parse(raw) : null;
+    if (!raw) return {};
+    // Back-compat: the key used to hold a plain 'on'/'off' string for an Indeed-only toggle.
+    if (raw === 'on' || raw === 'off') return { indeed: raw === 'on' };
+    const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
