@@ -14,6 +14,8 @@ import {
   Bot,
   Rocket,
   LogOut,
+  Search,
+  Settings,
   UserRound,
   CreditCard,
 } from 'lucide-react';
@@ -40,6 +42,12 @@ const NAV_ITEMS: NavItem[] = [
     icon: <LayoutDashboard size={18} />,
   },
   {
+    key: 'nav-search',
+    label: 'Search Jobs',
+    href: '/search',
+    icon: <Search size={18} />,
+  },
+  {
     key: 'nav-applied',
     label: 'Applied Jobs',
     href: '/applied-jobs',
@@ -56,6 +64,12 @@ const NAV_ITEMS: NavItem[] = [
     label: 'Billing',
     href: '/billing',
     icon: <CreditCard size={18} />,
+  },
+  {
+    key: 'nav-settings',
+    label: 'Settings',
+    href: '/settings',
+    icon: <Settings size={18} />,
   },
 ];
 
