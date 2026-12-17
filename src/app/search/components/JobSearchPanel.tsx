@@ -68,6 +68,39 @@ interface ActiveQuery {
   country: string;
 }
 
+// The last search's results are kept in localStorage so reopening the page shows the list
+// instantly, without re-calling the search API every time. The user refreshes with "Find jobs".
+const SEARCH_CACHE_KEY = 'jobbuddy_search_cache';
+
+interface SearchCache {
+  data: JobSearchResponse;
+  activeQuery: ActiveQuery | null;
+  pageSize: number;
+  savedAt: number;
+}
+
+function loadSearchCache(): SearchCache | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(SEARCH_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SearchCache;
+    if (!parsed?.data || !Array.isArray(parsed.data.jobs)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveSearchCache(cache: SearchCache) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SEARCH_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // A convenience cache, not critical — ignore quota/serialization failures.
+  }
+}
+
 export default function JobSearchPanel() {
   const { activeId: profileId } = useResumeProfiles();
 
@@ -78,6 +111,8 @@ export default function JobSearchPanel() {
 
   const [data, setData] = useState<JobSearchResponse | null>(null);
   const [activeQuery, setActiveQuery] = useState<ActiveQuery | null>(null);
+  // When the list came from localStorage (not a fresh fetch), show when it was last searched.
+  const [restoredAt, setRestoredAt] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [matching, setMatching] = useState(false);
   const [applyingId, setApplyingId] = useState('');
@@ -96,6 +131,22 @@ export default function JobSearchPanel() {
     // Preferences store LinkedIn location strings ("Bengaluru, Karnataka, India"); the search API
     // wants just the city, so take the part before the first comma.
     if (firstLocation) setCity((current) => current || firstLocation.split(',')[0].trim());
+  }, []);
+
+  // Restore the last search from localStorage after mount (not during render, to avoid an SSR
+  // hydration mismatch), so the list is on screen without re-calling the search API.
+  useEffect(() => {
+    const saved = loadSearchCache();
+    if (!saved) return;
+    setData(saved.data);
+    setActiveQuery(saved.activeQuery);
+    setRestoredAt(saved.savedAt ?? null);
+    if (saved.pageSize) setPageSize(saved.pageSize);
+    if (saved.activeQuery) {
+      setRole(saved.activeQuery.role);
+      setCity(saved.activeQuery.city);
+      setCountry(saved.activeQuery.country);
+    }
   }, []);
 
   // Seed the applied set so jobs already applied to show as such.
@@ -117,6 +168,15 @@ export default function JobSearchPanel() {
       active = false;
     };
   }, []);
+
+  // Persist the current results (including match scores and the page shown) so the next open
+  // restores them from localStorage instead of hitting the search API again.
+  useEffect(() => {
+    if (!data) return;
+    // Keep the original search time when these results were only restored or re-scored; stamp a
+    // fresh time only for a new fetch (runSearch clears restoredAt).
+    saveSearchCache({ data, activeQuery, pageSize, savedAt: restoredAt ?? Date.now() });
+  }, [data, activeQuery, pageSize, restoredAt]);
 
   const showError = (e: unknown, reason: string) => {
     if (isSubscriptionRequiredError(e)) {
@@ -146,6 +206,7 @@ export default function JobSearchPanel() {
       });
       setData(result);
       setActiveQuery(query);
+      setRestoredAt(null);
     } catch (e) {
       showError(e, 'search jobs');
     } finally {
@@ -221,6 +282,8 @@ export default function JobSearchPanel() {
 
   const canSearch = role.trim().length > 0 && !loading;
   const scoredCount = data ? data.jobs.filter((job) => job.match?.score != null).length : 0;
+  const restoredAgo =
+    restoredAt != null ? formatPosted(new Date(restoredAt).toISOString()) : null;
 
   return (
     <section className="card overflow-hidden fade-in" aria-label="Search and apply to jobs">
@@ -347,6 +410,15 @@ export default function JobSearchPanel() {
                 <Clock size={10} />
                 {data.search.cached ? 'Cached results' : 'Freshly fetched'}
               </span>
+              {restoredAt != null && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full border border-info/25 bg-info/10 px-2 py-0.5 text-info"
+                  title={`Last searched ${new Date(restoredAt).toLocaleString()} — press Find jobs to refresh`}
+                >
+                  <Clock size={10} />
+                  Your last search{restoredAgo ? ` · ${restoredAgo}` : ''}
+                </span>
+              )}
             </>
           )}
         </div>
