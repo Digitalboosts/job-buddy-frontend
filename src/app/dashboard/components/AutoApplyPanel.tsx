@@ -673,7 +673,9 @@ export default function AutoApplyPanel() {
         buildApplicationProfile(),
         buildApplicationBackend(),
         maxApplications,
-        autoSubmit
+        autoSubmit,
+        // If this job was tailored, upload the tailored resume at the form's resume step.
+        tailoredUrls[job.job_id]
       );
       // Drop polls sent before the bot started so auto-pilot can't start a second job.
       stateRevision.current++;

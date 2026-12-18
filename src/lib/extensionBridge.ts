@@ -353,10 +353,16 @@ export function startJobApplication(
    * Let the bot press Submit itself. Only Indeed's adapter honours it today (LinkedIn always
    * submits); defaults to false, so the bot fills the form and stops at the review step.
    */
-  allowSubmit?: boolean
+  allowSubmit?: boolean,
+  /**
+   * The resume tailored to this job (a `file_url` from POST /resume/tailor/). When provided, the
+   * bot uploads it at the apply form's resume step instead of the default uploaded resume. Omit to
+   * use the default resume.
+   */
+  tailoredResumeUrl?: string
 ) {
   return sendToExtension<{ ok: boolean; applicationState?: ApplicationState }>(
-    { type: 'START_APPLY', job, profile, backend, maxApplications, allowSubmit },
+    { type: 'START_APPLY', job, profile, backend, maxApplications, allowSubmit, tailoredResumeUrl },
     15000
   );
 }
