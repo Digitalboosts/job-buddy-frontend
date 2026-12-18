@@ -4,6 +4,10 @@ import type { ResumeInfo } from '@/lib/api';
 // chooseResumeVersion() return demo data in the shape the backend will send; replace their bodies
 // with apiFetch calls when the endpoints exist.
 
+// The "Improve your resume before you apply" step is hidden for now (it's still a frontend-only
+// mock, with no backend). Flip this to true to show it again once its backend is wired up.
+export const RESUME_IMPROVEMENT_ENABLED: boolean = false;
+
 export type ScoreCategory = 'keywords' | 'impact' | 'ats' | 'structure' | 'clarity';
 
 export type CategoryScores = Record<ScoreCategory, number>;

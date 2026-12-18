@@ -12,7 +12,11 @@ import {
   type ResumeInfo,
   type ResumeProfile,
 } from '@/lib/api';
-import { isResumeReviewed, markResumeReviewed } from '@/lib/resumeImprovement';
+import {
+  RESUME_IMPROVEMENT_ENABLED,
+  isResumeReviewed,
+  markResumeReviewed,
+} from '@/lib/resumeImprovement';
 import ResumeSummaryCard from './ResumeSummaryCard';
 import ResumeImprovementDialog, { type ResumeFileKind } from '../ResumeImprovementDialog';
 
@@ -120,7 +124,9 @@ export default function RoleResumeStep({
     uploaded && `profile:${uploaded.profileId}:${uploaded.fileUrl || uploaded.fileName}`;
 
   const handleContinue = () => {
-    if (uploaded && reviewKey && !isResumeReviewed(reviewKey)) setReviewing(true);
+    // The improvement step is hidden for now — advance without opening the dialog.
+    if (RESUME_IMPROVEMENT_ENABLED && uploaded && reviewKey && !isResumeReviewed(reviewKey))
+      setReviewing(true);
     else onNext();
   };
 

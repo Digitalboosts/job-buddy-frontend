@@ -11,7 +11,11 @@ import {
   type ResumeInfo,
   type SavedResume,
 } from '@/lib/api';
-import { isResumeReviewed, markResumeReviewed } from '@/lib/resumeImprovement';
+import {
+  RESUME_IMPROVEMENT_ENABLED,
+  isResumeReviewed,
+  markResumeReviewed,
+} from '@/lib/resumeImprovement';
 import { refreshResumeProfiles } from '@/lib/roleProfiles';
 import LinkedInResumeGuide from './LinkedInResumeGuide';
 import ResumeSummaryCard from './ResumeSummaryCard';
@@ -101,7 +105,8 @@ export default function ProfileStep({
     refreshResumeProfiles().catch(() => {});
     const savedUrl = latestResumeFileUrl(saved);
     const signature = savedUrl || saved.updated_at;
-    if (isResumeReviewed(signature)) {
+    // When the improvement step is hidden, advance straight to the next step after saving.
+    if (!RESUME_IMPROVEMENT_ENABLED || isResumeReviewed(signature)) {
       onNext();
       return;
     }
