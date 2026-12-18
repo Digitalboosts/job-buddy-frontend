@@ -10,6 +10,7 @@ import {
   ChevronDown,
   Download,
   ExternalLink,
+  FileText,
   Inbox,
   Loader2,
   MapPin,
@@ -51,8 +52,10 @@ import {
   JOBPILOT_API_BASE_URL,
   getToken,
   matchJobs,
+  tailorResume,
   type MatchableJob,
   type SubscriptionUsage,
+  type TailorResumeJob,
 } from '@/lib/api';
 import { useActiveResume, useResumeProfiles } from '@/lib/roleProfiles';
 import SubscribeDialog from '@/components/SubscribeDialog';
@@ -131,6 +134,20 @@ const isManualHandback = (failure: string) => {
   return MANUAL_HANDBACK_HINTS.some((hint) => text.includes(hint));
 };
 
+// The subset of a collected job worth sending to the tailor API. The backend accepts any shape;
+// this keeps the payload lean and relevant (a description, when the platform gave one, helps most).
+function jobForTailor(job: CollectedJob): TailorResumeJob {
+  return {
+    job_id: job.job_id,
+    title: job.title,
+    company: job.company,
+    location: job.location,
+    url: job.url,
+    description: job.description,
+    platform: job.platform,
+  };
+}
+
 type AutoPhase = 'idle' | 'collecting' | 'matching' | 'applying';
 
 function loadAutoPilot() {
@@ -193,6 +210,9 @@ export default function AutoApplyPanel() {
   const [jobs, setJobs] = useState<CollectedJob[]>([]);
   const [matching, setMatching] = useState(false);
   const [applyingJobId, setApplyingJobId] = useState('');
+  // Resume tailoring for a collected job: which one is in-flight, and the ready PDF link per job.
+  const [tailoringJobId, setTailoringJobId] = useState('');
+  const [tailoredUrls, setTailoredUrls] = useState<Record<string, string>>({});
   const [applicationNotice, setApplicationNotice] = useState('');
   const [applicationBusy, setApplicationBusy] = useState(false);
   const [clearingJobs, setClearingJobs] = useState(false);
@@ -582,6 +602,36 @@ export default function AutoApplyPanel() {
       return false;
     } finally {
       setMatching(false);
+    }
+  };
+
+  const handleTailor = async (job: CollectedJob) => {
+    if (tailoringJobId) return;
+    setTailoringJobId(job.job_id);
+    setError('');
+    setApplicationNotice('');
+    try {
+      const result = await tailorResume({
+        job: jobForTailor(job),
+        ...(profileId ? { profile_id: profileId } : {}),
+      });
+      const url = result.file_url ?? result.files?.[0]?.file_url ?? '';
+      if (!url) throw new Error('No tailored resume link was returned.');
+      setTailoredUrls((prev) => ({ ...prev, [job.job_id]: url }));
+      // A tab opened after the slow request is often popup-blocked — the card keeps an
+      // "Open resume" link as a reliable fallback.
+      window.open(url, '_blank', 'noopener,noreferrer');
+      setApplicationNotice(
+        `Tailored resume ready for "${job.title || 'this job'}" — use "Open resume" on the card if it didn't open.`
+      );
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        setError('Upload your resume first (in Profile), then tailor it to a job.');
+      } else if (!showPaywallFromError(e, 'tailor your resume')) {
+        setError(e instanceof Error ? e.message : 'Could not tailor your resume.');
+      }
+    } finally {
+      setTailoringJobId('');
     }
   };
 
@@ -1292,7 +1342,7 @@ export default function AutoApplyPanel() {
                         </p>
                       )}
                     </div>
-                    <div className="flex-shrink-0">
+                    <div className="flex flex-shrink-0 flex-col items-end gap-1.5">
                       {failed ? (
                         <button
                           type="button"
@@ -1371,6 +1421,33 @@ export default function AutoApplyPanel() {
                             <Send size={13} />
                           )}
                           Apply
+                        </button>
+                      )}
+                      {tailoredUrls[job.job_id] ? (
+                        <a
+                          href={tailoredUrls[job.job_id]}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Open the resume tailored to this job"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-info/30 bg-info/5 px-3 py-1.5 text-2xs font-semibold text-info transition-colors hover:bg-info/10"
+                        >
+                          <ExternalLink size={12} />
+                          Open resume
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleTailor(job)}
+                          disabled={Boolean(tailoringJobId)}
+                          title="Generate a resume tailored to this job (needs an uploaded resume)"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-3 py-1.5 text-2xs font-semibold text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          {tailoringJobId === job.job_id ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : (
+                            <FileText size={12} />
+                          )}
+                          {tailoringJobId === job.job_id ? 'Tailoring…' : 'Tailor resume'}
                         </button>
                       )}
                     </div>
