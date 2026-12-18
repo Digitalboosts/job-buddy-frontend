@@ -489,6 +489,37 @@ export function healthCheck() {
   return apiFetch<{ application: string; status: string }>('/test/app/', { method: 'GET' });
 }
 
+// A job to tailor the resume for. The backend sends the whole object to the AI, so send as much
+// as is known; job_id is recommended (it names the file and is echoed back for multi-job requests).
+export interface TailorResumeJob {
+  job_id?: string;
+  [key: string]: unknown;
+}
+
+export interface TailorResumeResponse {
+  message: string;
+  /** Single-job request: a direct, time-limited link to the tailored PDF. */
+  file_url?: string;
+  /** Multi-job request: one entry per job. */
+  files?: { job_id: string; file_url: string }[];
+}
+
+/**
+ * Backend: POST /resume/tailor/ — generate a tailored resume PDF for 1–20 jobs, using the user's
+ * already-uploaded resume. Requires a resume (404 otherwise). Can be slow (AI + PDF per job), so
+ * callers must show a loading state and not set a short timeout.
+ */
+export function tailorResume(payload: {
+  job: TailorResumeJob | TailorResumeJob[];
+  profile_id?: number;
+}) {
+  return apiFetch<TailorResumeResponse>(
+    '/resume/tailor/',
+    { method: 'POST', body: JSON.stringify(payload) },
+    true
+  );
+}
+
 export type ProfileAnswer = string | number | boolean;
 
 export interface ProfileDetails {

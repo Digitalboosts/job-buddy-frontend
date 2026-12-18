@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Clock,
   ExternalLink,
+  FileText,
   Globe,
   Inbox,
   Loader2,
@@ -24,11 +25,13 @@ import {
   getAppliedJobs,
   matchJobs,
   searchJobs,
+  tailorResume,
   type AppliedJobRecord,
   type JobSalary,
   type JobSearchResponse,
   type MatchableJob,
   type SearchedJob,
+  type TailorResumeJob,
 } from '@/lib/api';
 import { useResumeProfiles } from '@/lib/roleProfiles';
 import { loadSearchPreferences } from '@/lib/searchPreferences';
@@ -117,6 +120,10 @@ export default function JobSearchPanel() {
   const [matching, setMatching] = useState(false);
   const [applyingId, setApplyingId] = useState('');
   const [appliedIds, setAppliedIds] = useState<Set<string>>(new Set());
+  // Resume tailoring: which job is in-flight, and the ready PDF link per job (so a slow request's
+  // result stays openable even if the browser blocked the auto-opened tab).
+  const [tailoringId, setTailoringId] = useState('');
+  const [tailoredUrls, setTailoredUrls] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [paywallReason, setPaywallReason] = useState('');
@@ -278,6 +285,36 @@ export default function JobSearchPanel() {
         setApplyingId('');
       }
     })();
+  };
+
+  const handleTailor = async (job: SearchedJob) => {
+    if (tailoringId) return;
+    setTailoringId(job.job_id);
+    setError('');
+    setNotice('');
+    try {
+      const result = await tailorResume({
+        job: jobForTailor(job),
+        ...(profileId ? { profile_id: profileId } : {}),
+      });
+      const url = result.file_url ?? result.files?.[0]?.file_url ?? '';
+      if (!url) throw new Error('No tailored resume link was returned.');
+      setTailoredUrls((prev) => ({ ...prev, [job.job_id]: url }));
+      // The request can take a while, so an auto-opened tab is often popup-blocked — the card keeps
+      // an "Open resume" link as a reliable fallback.
+      window.open(url, '_blank', 'noopener,noreferrer');
+      setNotice(
+        `Tailored resume ready for "${job.title || 'this job'}" — use "Open resume" on the card if it didn't open.`
+      );
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        setError('Upload your resume first (in Profile), then tailor it to a job.');
+      } else {
+        showError(e, 'tailor your resume');
+      }
+    } finally {
+      setTailoringId('');
+    }
   };
 
   const canSearch = role.trim().length > 0 && !loading;
@@ -457,6 +494,10 @@ export default function JobSearchPanel() {
                 applying={applyingId === job.job_id}
                 applyDisabled={Boolean(applyingId) || loading}
                 onApply={() => handleApply(job)}
+                tailoring={tailoringId === job.job_id}
+                tailorDisabled={Boolean(tailoringId) || loading}
+                tailoredUrl={tailoredUrls[job.job_id]}
+                onTailor={() => handleTailor(job)}
               />
             ))}
           </ul>
@@ -495,12 +536,20 @@ function JobCard({
   applying,
   applyDisabled,
   onApply,
+  tailoring,
+  tailorDisabled,
+  tailoredUrl,
+  onTailor,
 }: {
   job: SearchedJob;
   applied: boolean;
   applying: boolean;
   applyDisabled: boolean;
   onApply: () => void;
+  tailoring: boolean;
+  tailorDisabled: boolean;
+  tailoredUrl?: string;
+  onTailor: () => void;
 }) {
   const score = job.match?.score ?? null;
   const strong = score != null && score >= 70;
@@ -582,9 +631,9 @@ function JobCard({
           </div>
         )}
       </div>
-      <div className="flex-shrink-0">
+      <div className="flex flex-shrink-0 flex-col items-stretch gap-1.5">
         {applied ? (
-          <span className="inline-flex items-center gap-1.5 rounded-lg border border-success/25 bg-success/10 px-3 py-2 text-xs font-semibold text-success">
+          <span className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-success/25 bg-success/10 px-3 py-2 text-xs font-semibold text-success">
             <CheckCircle2 size={13} />
             Applied
           </span>
@@ -594,7 +643,7 @@ function JobCard({
             onClick={onApply}
             disabled={applyDisabled || !job.url}
             title={job.url ? 'Open the posting and mark as applied' : 'No application link'}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
               strong
                 ? 'bg-primary text-primary-foreground shadow-sm hover:bg-primary/90'
                 : 'border border-border bg-background text-foreground hover:border-primary/50 hover:text-primary'
@@ -602,6 +651,29 @@ function JobCard({
           >
             {applying ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
             Apply
+          </button>
+        )}
+        {tailoredUrl ? (
+          <a
+            href={tailoredUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Open the resume tailored to this job"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-info/30 bg-info/5 px-3 py-1.5 text-2xs font-semibold text-info transition-colors hover:bg-info/10"
+          >
+            <ExternalLink size={12} />
+            Open resume
+          </a>
+        ) : (
+          <button
+            type="button"
+            onClick={onTailor}
+            disabled={tailorDisabled}
+            title="Generate a resume tailored to this job (needs an uploaded resume)"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-3 py-1.5 text-2xs font-semibold text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {tailoring ? <Loader2 size={12} className="animate-spin" /> : <FileText size={12} />}
+            {tailoring ? 'Tailoring…' : 'Tailor resume'}
           </button>
         )}
       </div>
@@ -773,6 +845,25 @@ function MatchLabel({ score, status }: { score: number | null; status?: string }
       {label}
     </span>
   );
+}
+
+// The subset of a search result worth sending to the tailor API — the fields that actually shape
+// a resume. The backend accepts any shape, so this just keeps the payload lean and relevant.
+function jobForTailor(job: SearchedJob): TailorResumeJob {
+  return {
+    job_id: job.job_id,
+    title: job.title,
+    company: job.company,
+    location: job.location,
+    url: job.url,
+    description: job.description,
+    employment_types: job.employment_types,
+    seniority: job.seniority,
+    technologies: job.technologies,
+    is_remote: job.is_remote,
+    is_hybrid: job.is_hybrid,
+    salary: job.salary ?? undefined,
+  };
 }
 
 function toAppliedRecord(job: SearchedJob): AppliedJobRecord {
