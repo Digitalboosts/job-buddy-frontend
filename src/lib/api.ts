@@ -509,15 +509,25 @@ export interface TailorResumeResponse {
  * already-uploaded resume. Requires a resume (404 otherwise). Can be slow (AI + PDF per job), so
  * callers must show a loading state and not set a short timeout.
  */
-export function tailorResume(payload: {
+export async function tailorResume(payload: {
   job: TailorResumeJob | TailorResumeJob[];
   profile_id?: number;
 }) {
-  return apiFetch<TailorResumeResponse>(
-    '/resume/tailor/',
-    { method: 'POST', body: JSON.stringify(payload) },
-    true
-  );
+  const body = JSON.stringify(payload);
+  const call = () =>
+    apiFetch<TailorResumeResponse>('/resume/tailor/', { method: 'POST', body }, true);
+  try {
+    return await call();
+  } catch (e) {
+    // The tailor step (an AI call + a PDF build) fails transiently often enough that the backend
+    // itself says "Please try again" on 500/502. Retry once after a short pause before surfacing it.
+    // 503 ("not configured") is a persistent config error — don't retry that.
+    if (e instanceof ApiError && (e.status === 500 || e.status === 502)) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      return call();
+    }
+    throw e;
+  }
 }
 
 export type ProfileAnswer = string | number | boolean;
