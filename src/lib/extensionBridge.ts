@@ -86,6 +86,37 @@ export function jobPlatform(job: Pick<CollectedJob, 'platform'>): JobPlatform {
   return job.platform ?? DEFAULT_PLATFORM;
 }
 
+// Hostname fragments that map an external job URL to the adapter the extension should run. Search
+// results are company/ATS pages rather than collected LinkedIn jobs, so the platform is read from
+// the posting URL; anything unrecognised falls back to the extension's generic form-filler.
+const URL_PLATFORMS: [string, JobPlatform][] = [
+  ['linkedin.com', 'linkedin'],
+  ['indeed.', 'indeed'],
+  ['naukri.com', 'naukri'],
+  ['greenhouse.io', 'greenhouse'],
+  ['lever.co', 'lever'],
+  ['myworkdayjobs.com', 'workday'],
+  ['workday.com', 'workday'],
+  ['ashbyhq.com', 'ashby'],
+  ['smartrecruiters.com', 'smartrecruiters'],
+  ['icims.com', 'icims'],
+];
+
+/** Best-effort platform for an external posting URL, for the extension's adapter registry. */
+export function platformFromUrl(url: string | null | undefined): JobPlatform {
+  if (!url) return 'generic';
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return 'generic';
+  }
+  for (const [needle, platform] of URL_PLATFORMS) {
+    if (host.includes(needle)) return platform;
+  }
+  return 'generic';
+}
+
 export interface CollectorFilters {
   easyApply: boolean;
   jobType: string[];
@@ -137,13 +168,7 @@ export interface CollectedJob {
 }
 
 export type ApplicationQuestionType =
-  | 'text'
-  | 'textarea'
-  | 'select'
-  | 'radio'
-  | 'checkbox'
-  | 'file'
-  | 'unknown';
+  'text' | 'textarea' | 'select' | 'radio' | 'checkbox' | 'file' | 'unknown';
 
 export interface ApplicationQuestionOption {
   value: string;
@@ -334,6 +359,21 @@ export function runSearch(config: CollectorConfig) {
 
 export function getExtensionState() {
   return sendToExtension<ExtensionState>({ type: 'GET_STATE' });
+}
+
+export interface ApplyFrame {
+  ok: boolean;
+  /** The latest apply-tab screenshot as a data URL, or null when none is available yet. */
+  frame: string | null;
+  /** When the frame was captured (epoch ms), or null. */
+  at: number | null;
+  /** Whether the extension is actively capturing frames right now. */
+  capturing: boolean;
+}
+
+/** The latest live screenshot of the apply tab, captured by the extension over the debugger API. */
+export function getApplyFrame() {
+  return sendToExtension<ApplyFrame>({ type: 'GET_APPLY_FRAME' }, 4000);
 }
 
 export function stopExtension() {

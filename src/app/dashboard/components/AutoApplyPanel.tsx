@@ -10,7 +10,6 @@ import {
   ChevronDown,
   Download,
   ExternalLink,
-  FileText,
   Inbox,
   Loader2,
   MapPin,
@@ -43,6 +42,7 @@ import {
   PLATFORM_LABELS,
   type ApplicationBackendContext,
   type ApplicationProfile,
+  type ApplicationStatus,
   type CollectedJob,
   type JobPlatform,
   type RunState,
@@ -50,15 +50,27 @@ import {
 import {
   ApiError,
   JOBPILOT_API_BASE_URL,
+  getProfileDetails,
   getToken,
   matchJobs,
+  saveProfileDetails,
   tailorResume,
+  tailoredResumeIdOf,
   type MatchableJob,
   type SubscriptionUsage,
   type TailorResumeJob,
 } from '@/lib/api';
+import { PLATFORMS } from '@/lib/platforms';
+import { buildApplicationProfile as buildApplicationProfileFromResume } from '@/lib/applicationProfile';
 import { useActiveResume, useResumeProfiles } from '@/lib/roleProfiles';
 import SubscribeDialog from '@/components/SubscribeDialog';
+import TailorResumeButton from '@/components/TailorResumeButton';
+import ApplyActivityView, {
+  appendApplyEvent,
+  APPLY_ACTIVE_STATUSES,
+  type ApplyActivityJob,
+  type ApplyEvent,
+} from '@/components/ApplyActivityView';
 import {
   isSubscriptionRequiredError,
   refreshSubscription,
@@ -66,6 +78,8 @@ import {
   getSubscriptionSnapshot,
   formatResetAt,
   limitReachedMessage,
+  tailorLimitReached,
+  tailorLimitReachedMessage,
 } from '@/lib/subscription';
 import { syncSubmittedJobs } from '@/lib/appliedJobsSync';
 import { prefilledJobTitles } from '@/lib/jobTitles';
@@ -180,6 +194,29 @@ export default function AutoApplyPanel() {
   // Which job board to collect from. LinkedIn is fully supported (collect + auto-apply); Indeed
   // collects jobs for review today (auto-apply is still LinkedIn-only — see autoEnabled below).
   const [platform, setPlatform] = useState<JobPlatform>(DEFAULT_PLATFORM);
+  // The platform is chosen on the Profile page (saved as selected_profile). The board here starts
+  // from that choice and writes changes back, so the two stay in step.
+  useEffect(() => {
+    let active = true;
+    getProfileDetails()
+      .then((details) => {
+        if (active && details.selected_profile) setPlatform(details.selected_profile);
+      })
+      .catch(() => {
+        // No saved profile yet; keep the default board.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  const chooseBoard = (board: JobPlatform) => {
+    setPlatform(board);
+    // Persist the choice so the Profile page and a next visit agree. selected_profile only knows
+    // linkedin/indeed; other boards don't change the saved choice. Fire-and-forget.
+    if (board === 'linkedin' || board === 'indeed') {
+      void saveProfileDetails({ selected_profile: board }).catch(() => {});
+    }
+  };
   const [searchPrefs, setSearchPrefs] = useState<SearchPreferences | null>(null);
   const [jobType, setJobType] = useState('F');
   const [datePosted, setDatePosted] = useState('r86400');
@@ -213,6 +250,11 @@ export default function AutoApplyPanel() {
   // Resume tailoring for a collected job: which one is in-flight, and the ready PDF link per job.
   const [tailoringJobId, setTailoringJobId] = useState('');
   const [tailoredUrls, setTailoredUrls] = useState<Record<string, string>>({});
+  // The tailored resume generated per job, so "Match all jobs with new resume" can re-score the
+  // whole list against it; prevScores keeps the scores from before that re-score (old → new).
+  const [tailoredResumeIds, setTailoredResumeIds] = useState<Record<string, number>>({});
+  const [prevScores, setPrevScores] = useState<Record<string, number>>({});
+  const [rematchResumeId, setRematchResumeId] = useState<number | null>(null);
   const [applicationNotice, setApplicationNotice] = useState('');
   const [applicationBusy, setApplicationBusy] = useState(false);
   const [clearingJobs, setClearingJobs] = useState(false);
@@ -222,6 +264,14 @@ export default function AutoApplyPanel() {
   // What the user tried to do without a plan; non-empty opens the subscribe dialog.
   const [paywallReason, setPaywallReason] = useState('');
   const [applicationStatus, setApplicationStatus] = useState('');
+  // The live activity panel: the job being applied to and the ordered log of the extension's steps
+  // (shared with the search page), reset whenever the extension moves on to a different job.
+  const [applicationJob, setApplicationJob] = useState<ApplyActivityJob | null>(null);
+  const [applicationEvents, setApplicationEvents] = useState<ApplyEvent[]>([]);
+  const applyJobId = useRef<string>('');
+  // Whether the activity panel is open. Gates the poll so it never reopens a panel that was
+  // dismissed (manually or by auto-close) for an application that already finished.
+  const applyOpenRef = useRef(false);
   const [autoPilot, setAutoPilot] = useState(true);
   const [autoSubmitMap, setAutoSubmitMap] = useState<Record<string, boolean>>({});
   const [autoPhase, setAutoPhase] = useState<AutoPhase>('idle');
@@ -252,6 +302,8 @@ export default function AutoApplyPanel() {
     'usage' in subscription &&
     (subscription.usage.can_apply === 0 || dailyApplicationsLeft(subscription.usage) === 0);
   const applyLimitReached = attempts >= maxApplications || quotaReached;
+  // The monthly tailored-resume cap is separate from the daily apply quota.
+  const tailorReached = 'usage' in subscription && tailorLimitReached(subscription.usage);
   const isPaid = subscription.status === 'active';
   // Auto-apply drives the platform's apply flow, which only LinkedIn implements today. On other
   // boards the panel still collects jobs for manual review, but does not auto-apply.
@@ -334,39 +386,46 @@ export default function AutoApplyPanel() {
         if (state.jobs) {
           setJobs(state.jobs);
         }
-        setApplicationBusy(
-          [...BUSY_APPLICATION_STATUSES, 'needs_answers'].includes(
-            state.applicationState?.status ?? ''
-          )
-        );
-        setApplicationStatus(state.applicationState?.status ?? '');
+        const appState = state.applicationState;
+        const status = appState?.status ?? '';
+        setApplicationBusy([...BUSY_APPLICATION_STATUSES, 'needs_answers'].includes(status));
+        setApplicationStatus(status);
+        // Feed the live activity panel. A different job_id means the extension moved on (auto-pilot
+        // steps through the list), so start that job's log fresh.
+        // Only OPEN the panel for an application that is still active; keep updating it while it
+        // is open. Never reopen it for a finished (submitted/error/idle) job left in storage —
+        // that caused the panel to flicker back after it auto-closed.
+        const active = APPLY_ACTIVE_STATUSES.includes(status as ApplicationStatus);
+        if (appState?.job && status && (applyOpenRef.current || active)) {
+          applyOpenRef.current = true;
+          const id = String(appState.job.job_id ?? '');
+          setApplicationJob({
+            title: appState.job.title,
+            company: appState.job.company,
+            url: appState.job.url,
+          });
+          const questionCount = appState.questions?.length ?? 0;
+          const detail =
+            status === 'needs_answers' && questionCount
+              ? `${questionCount} question${questionCount > 1 ? 's' : ''}`
+              : status === 'error'
+                ? appState.error
+                : undefined;
+          setApplicationEvents((prev) =>
+            id && id !== applyJobId.current
+              ? [{ status: status as ApplicationStatus, at: Date.now(), detail }]
+              : appendApplyEvent(prev, status as ApplicationStatus, detail)
+          );
+          if (id) applyJobId.current = id;
+        }
       } catch {
         // Keep polling so extension reloads can reconnect.
       }
     }, POLL_MS);
   };
 
-  const buildApplicationProfile = (): ApplicationProfile => {
-    const info = resume?.resume_information;
-    const name = resume?.name || info?.name || '';
-    const [firstName, ...restName] = name.split(/\s+/).filter(Boolean);
-    return {
-      name,
-      fullName: name,
-      firstName,
-      lastName: restName.join(' '),
-      email: info?.email || '',
-      phone: resume?.phone_number || info?.phone || '',
-      linkedin: info?.linkedin || '',
-      github: info?.github || '',
-      portfolio: info?.portfolio || '',
-      targetRole: info?.target_role || info?.job_titles?.[0] || '',
-      experienceYears: info?.experience_years,
-      skills: Array.isArray(info?.skills) ? info.skills : [],
-      summary: Array.isArray(info?.key_experience) ? info.key_experience.join('\n') : '',
-      raw: info ? { ...info } : undefined,
-    };
-  };
+  const buildApplicationProfile = (): ApplicationProfile =>
+    buildApplicationProfileFromResume(resume);
 
   const buildApplicationBackend = (): ApplicationBackendContext => {
     const info = resume?.resume_information;
@@ -528,6 +587,9 @@ export default function AutoApplyPanel() {
         },
       });
       setJobs([]);
+      setTailoredUrls({});
+      setTailoredResumeIds({});
+      setPrevScores({});
       setRunState({ status: 'starting' });
       if (autoEnabled) {
         autoSawRun.current = false;
@@ -567,6 +629,9 @@ export default function AutoApplyPanel() {
       await clearCollectedJobs();
       stateRevision.current++;
       setJobs([]);
+      setTailoredUrls({});
+      setTailoredResumeIds({});
+      setPrevScores({});
       setRunState({ status: 'idle' });
       setApplicationBusy(false);
       setApplicationNotice('Collected jobs cleared.');
@@ -594,6 +659,8 @@ export default function AutoApplyPanel() {
       const { jobs: matched } = await matchJobs(jobs as MatchableJob[], profileId);
       const saved = await saveJobMatches(matched as CollectedJob[]);
       stateRevision.current++;
+      // A fresh match against the base resume replaces any "old → new" comparison.
+      setPrevScores({});
       setJobs(saved.jobs);
       return true;
     } catch (e) {
@@ -605,8 +672,47 @@ export default function AutoApplyPanel() {
     }
   };
 
+  // Re-score every collected job against a tailored resume (from a "Tailor resume" result). Scores
+  // can go down — the resume was written for one job — so we keep the previous scores for old → new.
+  const handleMatchWithTailored = async (resumeId: number): Promise<void> => {
+    if (jobs.length === 0 || matching || isRunning || applicationBusy) return;
+    setError('');
+    setMatching(true);
+    setRematchResumeId(resumeId);
+    try {
+      if (!(await requirePlan('match jobs with your resume'))) return;
+      const before: Record<string, number> = {};
+      jobs.forEach((job) => {
+        if (typeof job.match?.score === 'number') before[job.job_id] = job.match.score;
+      });
+      const { jobs: matched } = await matchJobs(jobs as MatchableJob[], undefined, resumeId);
+      const saved = await saveJobMatches(matched as CollectedJob[]);
+      stateRevision.current++;
+      setPrevScores(before);
+      setJobs(saved.jobs);
+      setApplicationNotice('Scored every job against the new tailored resume.');
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        setError('That tailored resume is no longer available — tailor the job again, then match.');
+      } else if (e instanceof ApiError && e.status === 503) {
+        setError('Matching is busy right now — give it a moment and try again.');
+      } else if (!showPaywallFromError(e, 'match jobs with your resume')) {
+        setError(e instanceof Error ? e.message : 'Could not match jobs.');
+      }
+    } finally {
+      setMatching(false);
+      setRematchResumeId(null);
+    }
+  };
+
   const handleTailor = async (job: CollectedJob) => {
     if (tailoringJobId) return;
+    // Out of monthly quota: show the limit + upgrade prompt instead of a doomed request.
+    if ('usage' in subscription && tailorLimitReached(subscription.usage)) {
+      setError(tailorLimitReachedMessage(subscription.usage));
+      setPaywallReason('tailor your resume');
+      return;
+    }
     setTailoringJobId(job.job_id);
     setError('');
     setApplicationNotice('');
@@ -618,6 +724,10 @@ export default function AutoApplyPanel() {
       const url = result.file_url ?? result.files?.[0]?.file_url ?? '';
       if (!url) throw new Error('No tailored resume link was returned.');
       setTailoredUrls((prev) => ({ ...prev, [job.job_id]: url }));
+      const resumeId = tailoredResumeIdOf(result);
+      if (typeof resumeId === 'number') {
+        setTailoredResumeIds((prev) => ({ ...prev, [job.job_id]: resumeId }));
+      }
       // A tab opened after the slow request is often popup-blocked — the card keeps an
       // "Open resume" link as a reliable fallback.
       window.open(url, '_blank', 'noopener,noreferrer');
@@ -681,6 +791,11 @@ export default function AutoApplyPanel() {
       stateRevision.current++;
       setApplicationBusy(true);
       setApplicationStatus('opening');
+      // Open the live activity panel right away, before the first poll reports the status.
+      applyOpenRef.current = true;
+      applyJobId.current = String(job.job_id);
+      setApplicationJob({ title: job.title, company: job.company, url: job.url });
+      setApplicationEvents([{ status: 'opening', at: Date.now() }]);
       setApplicationNotice(
         autoRunning
           ? `Auto-pilot: applying to ${job.title || 'job'}${job.company ? ` at ${job.company}` : ''}…`
@@ -699,6 +814,15 @@ export default function AutoApplyPanel() {
   const finishAutoPilot = (message: string) => {
     setAutoPhase('idle');
     setApplicationNotice(message);
+  };
+
+  // Close the activity panel once the run is over (kept open while the extension is working).
+  const dismissApplication = () => {
+    if (applicationBusy) return;
+    applyOpenRef.current = false;
+    setApplicationJob(null);
+    setApplicationEvents([]);
+    applyJobId.current = '';
   };
 
   // Auto-pilot step 1 -> 2: once collection finishes, match with the resume.
@@ -852,321 +976,343 @@ export default function AutoApplyPanel() {
 
   return (
     <section className="card mb-6 overflow-hidden fade-in" aria-label="Find and apply to jobs">
-      {/* Header */}
-      <div className="flex flex-col gap-4 border-b border-border bg-gradient-to-br from-primary/5 via-card to-card p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6">
-        <div className="flex items-start gap-3">
-          <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
-            <Zap size={18} />
-          </div>
-          <div>
-            <h2 className="text-base font-semibold text-foreground">Find &amp; apply to jobs</h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              {autoEnabled
-                ? 'Auto-pilot is on: one click finds jobs, scores them against your resume and applies only to 55%+ matches.'
-                : 'Search LinkedIn, match jobs with your resume, then apply in one click.'}
-            </p>
-          </div>
-        </div>
-        <RunStatus runState={runState} jobsCount={jobs.length} appliedCount={appliedCount} />
-      </div>
-
-      <Stepper
-        stage={stage}
-        running={isRunning || autoRunning}
-        steps={autoEnabled ? AUTO_STEPS : STEPS}
-      />
-
-      {/* Search */}
-      <div className="px-5 pb-5 sm:px-6">
-        {/* Which job board to collect from */}
-        <div className="mb-2 flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-muted-foreground">Job board</span>
-          <div className="inline-flex rounded-lg border border-border bg-background p-0.5">
-            {(['linkedin', 'indeed'] as JobPlatform[]).map((option) => (
-              <button
-                key={option}
-                type="button"
-                onClick={() => setPlatform(option)}
-                disabled={isRunning}
-                aria-pressed={platform === option}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                  platform === option
-                    ? 'bg-primary text-primary-foreground shadow-sm'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                {PLATFORM_LABELS[option]}
-              </button>
-            ))}
-          </div>
-          {platform !== 'linkedin' && (
-            <span className="text-xs text-muted-foreground">
-              Collects jobs for review · auto-apply is LinkedIn-only for now
-            </span>
-          )}
-        </div>
-        {/* Let the bot press Submit itself, or fill the form and stop at the review step. The
-            choice is remembered per board (LinkedIn defaults on, Indeed off). */}
-        <div className="mb-2 flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            role="switch"
-            aria-checked={autoSubmit}
-            onClick={toggleAutoSubmit}
-            disabled={isRunning}
-            title={`On: the bot submits ${PLATFORM_LABELS[platform]} applications itself. Off: it fills the form and stops at the review step for you to submit.`}
-            className="flex h-8 items-center gap-2 rounded-full border border-primary/30 bg-primary/5 px-3 text-xs font-medium text-primary disabled:opacity-60"
-          >
-            <span
-              className={`relative h-4 w-7 rounded-full transition-colors ${autoSubmit ? 'bg-primary' : 'bg-muted-foreground/30'}`}
-            >
-              <span
-                className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all ${autoSubmit ? 'left-3.5' : 'left-0.5'}`}
-              />
-            </span>
-            <Send size={12} />
-            Auto-submit
-          </button>
-          <span className="text-xs text-muted-foreground">
-            {autoSubmit
-              ? `The bot will submit ${PLATFORM_LABELS[platform]} applications for you.`
-              : `The bot fills the ${PLATFORM_LABELS[platform]} form and stops at review for you to submit.`}
-          </span>
-        </div>
-        <div className="grid grid-cols-1 gap-2 rounded-xl border border-border bg-background p-2 shadow-sm md:grid-cols-[1fr_1fr_auto]">
-          <div>
-            <label htmlFor="job-title-keyword" className="sr-only">
-              Job title
-            </label>
-            <JobTitleCombobox
-              id="job-title-keyword"
-              value={term}
-              onChange={setTerm}
-              defaults={titleDefaults}
-              placeholder="Job title or tech, e.g. react, python"
-              inputClassName="input-base h-11 w-full pl-9 text-sm"
-              disabled={isRunning}
-            />
-          </div>
-          <div>
-            <label htmlFor="search-location" className="sr-only">
-              Location
-            </label>
-            <LocationCombobox
-              id="search-location"
-              value={location}
-              onChange={setLocation}
-              placeholder="City, country or region"
-              inputClassName="input-base h-11 w-full pl-9 text-sm"
-              disabled={isRunning}
-            />
-          </div>
-          {!isRunning && !applicationBusy && !autoRunning ? (
-            <button
-              onClick={handleApply}
-              disabled={!term.trim() || submitting || applicationBusy || matching || clearingJobs}
-              className="btn-primary glow-primary h-11 justify-center px-6 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {submitting ? (
-                <Loader2 size={16} className="animate-spin" />
-              ) : autoEnabled ? (
-                <Rocket size={16} />
-              ) : (
-                <Search size={16} />
-              )}
-              {autoEnabled ? 'Apply to best matches' : 'Find jobs'}
-            </button>
-          ) : (
-            <button onClick={handleStop} className="btn-danger h-11 justify-center px-6">
-              <Square size={14} />
-              Stop
-            </button>
-          )}
-        </div>
-
-        {/* Quick picks from preferences */}
-        {searchPrefs &&
-          ((searchPrefs.titles?.length ?? 0) > 1 || (searchPrefs.locations?.length ?? 0) > 1) && (
-            <div className="mt-3 space-y-1.5">
-              <QuickPicks
-                label="Your titles"
-                values={searchPrefs.titles ?? []}
-                active={term}
-                onPick={setTerm}
-                disabled={isRunning}
-              />
-              <QuickPicks
-                label="Your locations"
-                values={searchPrefs.locations ?? []}
-                active={location}
-                onPick={setLocation}
-                disabled={isRunning}
-              />
+      {/* Header, stepper and search — hidden while the live apply preview is up, to focus on it */}
+      {!applicationJob && (
+        <>
+          {/* Header */}
+          <div className="flex flex-col gap-4 border-b border-border bg-gradient-to-br from-primary/5 via-card to-card p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
+                <Zap size={18} />
+              </div>
+              <div>
+                <h2 className="text-base font-semibold text-foreground">
+                  Find &amp; apply to jobs
+                </h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {autoEnabled
+                    ? 'Auto-pilot is on: one click finds jobs, scores them against your resume and applies only to 55%+ matches.'
+                    : 'Search LinkedIn, match jobs with your resume, then apply in one click.'}
+                </p>
+              </div>
             </div>
-          )}
+            <RunStatus runState={runState} jobsCount={jobs.length} appliedCount={appliedCount} />
+          </div>
 
-        {/* Filters */}
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          <FilterSelect
-            label="Job type"
-            value={jobType}
-            onChange={setJobType}
-            options={JOB_TYPE_OPTIONS}
-            disabled={isRunning}
+          <Stepper
+            stage={stage}
+            running={isRunning || autoRunning}
+            steps={autoEnabled ? AUTO_STEPS : STEPS}
           />
-          <FilterSelect
-            label="Posted"
-            value={datePosted}
-            onChange={setDatePosted}
-            options={DATE_POSTED_OPTIONS}
-            disabled={isRunning}
-          />
-          <label className="flex h-8 items-center gap-2 rounded-full border border-border bg-background pl-3 pr-1 text-xs text-muted-foreground">
-            Jobs
-            <input
-              id="max-applications"
-              type="number"
-              min={1}
-              max={DAILY_APPLICATION_LIMIT}
-              step={1}
-              value={maxApplicationsInput}
-              placeholder={String(DEFAULT_MAX_APPLICATIONS)}
-              onChange={(e) => handleMaxApplicationsChange(e.target.value)}
-              className="h-6 w-14 rounded-full border-0 bg-muted px-2 text-center text-xs font-medium text-foreground focus:ring-2 focus:ring-primary/40"
-              disabled={isRunning}
-              title="Up to this many jobs are collected; failed attempts also count toward the limit."
-            />
-          </label>
-          {isPaid && (
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoPilot}
-              onClick={toggleAutoPilot}
-              disabled={isRunning || autoRunning}
-              title="Automatically match and apply to jobs scoring 55% or higher after the search finishes"
-              className="flex h-8 items-center gap-2 rounded-full border border-primary/30 bg-primary/5 px-3 text-xs font-medium text-primary disabled:opacity-60"
-            >
-              <span
-                className={`relative h-4 w-7 rounded-full transition-colors ${autoPilot ? 'bg-primary' : 'bg-muted-foreground/30'}`}
+
+          {/* Search */}
+          <div className="px-5 pb-5 sm:px-6">
+            {/* Which job board to collect from */}
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Job board</span>
+              <div className="inline-flex rounded-lg border border-border bg-background p-0.5">
+                {PLATFORMS.map(({ id }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => chooseBoard(id)}
+                    disabled={isRunning}
+                    aria-pressed={platform === id}
+                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                      platform === id
+                        ? 'bg-primary text-primary-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {PLATFORM_LABELS[id]}
+                  </button>
+                ))}
+              </div>
+              {platform !== 'linkedin' && (
+                <span className="text-xs text-muted-foreground">
+                  Collects jobs for review · auto-apply is LinkedIn-only for now
+                </span>
+              )}
+            </div>
+            {/* Let the bot press Submit itself, or fill the form and stop at the review step. The
+            choice is remembered per board (LinkedIn defaults on, Indeed off). */}
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoSubmit}
+                onClick={toggleAutoSubmit}
+                disabled={isRunning}
+                title={`On: the bot submits ${PLATFORM_LABELS[platform]} applications itself. Off: it fills the form and stops at the review step for you to submit.`}
+                className="flex h-8 items-center gap-2 rounded-full border border-primary/30 bg-primary/5 px-3 text-xs font-medium text-primary disabled:opacity-60"
               >
                 <span
-                  className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all ${autoPilot ? 'left-3.5' : 'left-0.5'}`}
-                />
-              </span>
-              <Rocket size={12} />
-              Auto-pilot
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setShowAdvanced((value) => !value)}
-            aria-expanded={showAdvanced}
-            className="ml-auto flex h-8 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-          >
-            <SlidersHorizontal size={13} />
-            Advanced
-            <ChevronDown
-              size={13}
-              className={`transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
-            />
-          </button>
-        </div>
-
-        {showAdvanced && (
-          <div className="mt-3 grid grid-cols-2 gap-3 rounded-lg border border-border bg-muted/40 p-3 sm:grid-cols-4 fade-in">
-            <NumberField
-              label="Max pages"
-              value={maxPages}
-              onChange={setMaxPages}
-              min={1}
-              disabled={isRunning}
-            />
-            <NumberField
-              label="Jobs per page"
-              value={maxJobs}
-              onChange={setMaxJobs}
-              min={1}
-              max={100}
-              disabled={isRunning}
-            />
-            <NumberField
-              label="Experience (years)"
-              value={experienceYears}
-              onChange={setExperienceYears}
-              min={0}
-              step={0.5}
-              disabled={isRunning}
-            />
-            <NumberField
-              label="Delay per job (ms)"
-              value={delayMs}
-              onChange={setDelayMs}
-              min={800}
-              step={100}
-              disabled={isRunning}
-            />
-          </div>
-        )}
-
-        {/* Preferences in use */}
-        <div className="mt-3 flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
-          {prefDetails.length > 0 ? (
-            <>
-              <span className="mr-0.5">Using your preferences:</span>
-              {prefDetails.map((detail) => (
-                <span key={detail} className="rounded-full bg-muted px-2 py-0.5 text-foreground">
-                  {detail}
+                  className={`relative h-4 w-7 rounded-full transition-colors ${autoSubmit ? 'bg-primary' : 'bg-muted-foreground/30'}`}
+                >
+                  <span
+                    className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all ${autoSubmit ? 'left-3.5' : 'left-0.5'}`}
+                  />
                 </span>
-              ))}
-              <Link
-                href={EDIT_PREFERENCES_HREF}
-                className="ml-1 inline-flex items-center gap-1 font-medium text-primary hover:underline"
-              >
-                <Pencil size={11} /> Edit
-              </Link>
-            </>
-          ) : (
-            <Link
-              href={EDIT_PREFERENCES_HREF}
-              className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
-            >
-              <SlidersHorizontal size={11} /> Set your job preferences to improve results
-            </Link>
-          )}
-        </div>
-
-        {isRunning && (
-          <div
-            className="mt-4 rounded-lg border border-primary/20 bg-primary/5 p-3"
-            aria-live="polite"
-          >
-            <div className="flex items-center justify-between text-xs">
-              <span className="flex items-center gap-2 font-medium text-foreground">
-                <Loader2 size={13} className="animate-spin text-primary" />
-                Collecting jobs from LinkedIn…
-              </span>
-              <span className="tabular-nums text-muted-foreground">
-                {collectedSoFar} / {maxApplications}
+                <Send size={12} />
+                Auto-submit
+              </button>
+              <span className="text-xs text-muted-foreground">
+                {autoSubmit
+                  ? `The bot will submit ${PLATFORM_LABELS[platform]} applications for you.`
+                  : `The bot fills the ${PLATFORM_LABELS[platform]} form and stops at review for you to submit.`}
               </span>
             </div>
-            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted">
-              <div
-                className="h-full rounded-full bg-primary transition-all duration-500"
-                style={{
-                  width: `${Math.min(100, Math.max(6, (collectedSoFar / Math.max(1, maxApplications)) * 100))}%`,
-                }}
+            <div className="grid grid-cols-1 gap-2 rounded-xl border border-border bg-background p-2 shadow-sm md:grid-cols-[1fr_1fr_auto]">
+              <div>
+                <label htmlFor="job-title-keyword" className="sr-only">
+                  Job title
+                </label>
+                <JobTitleCombobox
+                  id="job-title-keyword"
+                  value={term}
+                  onChange={setTerm}
+                  defaults={titleDefaults}
+                  placeholder="Job title or tech, e.g. react, python"
+                  inputClassName="input-base h-11 w-full pl-9 text-sm"
+                  disabled={isRunning}
+                />
+              </div>
+              <div>
+                <label htmlFor="search-location" className="sr-only">
+                  Location
+                </label>
+                <LocationCombobox
+                  id="search-location"
+                  value={location}
+                  onChange={setLocation}
+                  placeholder="City, country or region"
+                  inputClassName="input-base h-11 w-full pl-9 text-sm"
+                  disabled={isRunning}
+                />
+              </div>
+              {!isRunning && !applicationBusy && !autoRunning ? (
+                <button
+                  onClick={handleApply}
+                  disabled={
+                    !term.trim() || submitting || applicationBusy || matching || clearingJobs
+                  }
+                  className="btn-primary glow-primary h-11 justify-center px-6 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {submitting ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : autoEnabled ? (
+                    <Rocket size={16} />
+                  ) : (
+                    <Search size={16} />
+                  )}
+                  {autoEnabled ? 'Apply to best matches' : 'Find jobs'}
+                </button>
+              ) : (
+                <button onClick={handleStop} className="btn-danger h-11 justify-center px-6">
+                  <Square size={14} />
+                  Stop
+                </button>
+              )}
+            </div>
+
+            {/* Quick picks from preferences */}
+            {searchPrefs &&
+              ((searchPrefs.titles?.length ?? 0) > 1 ||
+                (searchPrefs.locations?.length ?? 0) > 1) && (
+                <div className="mt-3 space-y-1.5">
+                  <QuickPicks
+                    label="Your titles"
+                    values={searchPrefs.titles ?? []}
+                    active={term}
+                    onPick={setTerm}
+                    disabled={isRunning}
+                  />
+                  <QuickPicks
+                    label="Your locations"
+                    values={searchPrefs.locations ?? []}
+                    active={location}
+                    onPick={setLocation}
+                    disabled={isRunning}
+                  />
+                </div>
+              )}
+
+            {/* Filters */}
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <FilterSelect
+                label="Job type"
+                value={jobType}
+                onChange={setJobType}
+                options={JOB_TYPE_OPTIONS}
+                disabled={isRunning}
               />
+              <FilterSelect
+                label="Posted"
+                value={datePosted}
+                onChange={setDatePosted}
+                options={DATE_POSTED_OPTIONS}
+                disabled={isRunning}
+              />
+              <label className="flex h-8 items-center gap-2 rounded-full border border-border bg-background pl-3 pr-1 text-xs text-muted-foreground">
+                Jobs
+                <input
+                  id="max-applications"
+                  type="number"
+                  min={1}
+                  max={DAILY_APPLICATION_LIMIT}
+                  step={1}
+                  value={maxApplicationsInput}
+                  placeholder={String(DEFAULT_MAX_APPLICATIONS)}
+                  onChange={(e) => handleMaxApplicationsChange(e.target.value)}
+                  className="h-6 w-14 rounded-full border-0 bg-muted px-2 text-center text-xs font-medium text-foreground focus:ring-2 focus:ring-primary/40"
+                  disabled={isRunning}
+                  title="Up to this many jobs are collected; failed attempts also count toward the limit."
+                />
+              </label>
+              {isPaid && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoPilot}
+                  onClick={toggleAutoPilot}
+                  disabled={isRunning || autoRunning}
+                  title="Automatically match and apply to jobs scoring 55% or higher after the search finishes"
+                  className="flex h-8 items-center gap-2 rounded-full border border-primary/30 bg-primary/5 px-3 text-xs font-medium text-primary disabled:opacity-60"
+                >
+                  <span
+                    className={`relative h-4 w-7 rounded-full transition-colors ${autoPilot ? 'bg-primary' : 'bg-muted-foreground/30'}`}
+                  >
+                    <span
+                      className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all ${autoPilot ? 'left-3.5' : 'left-0.5'}`}
+                    />
+                  </span>
+                  <Rocket size={12} />
+                  Auto-pilot
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((value) => !value)}
+                aria-expanded={showAdvanced}
+                className="ml-auto flex h-8 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <SlidersHorizontal size={13} />
+                Advanced
+                <ChevronDown
+                  size={13}
+                  className={`transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
+                />
+              </button>
             </div>
-          </div>
-        )}
 
-        {error && <Alert tone="danger">{error}</Alert>}
-        {!error && runState.status === 'error' && runState.error && (
-          <Alert tone="danger">Extension error: {runState.error}</Alert>
-        )}
-        {!error && applicationNotice && <Alert tone="success">{applicationNotice}</Alert>}
-      </div>
+            {showAdvanced && (
+              <div className="mt-3 grid grid-cols-2 gap-3 rounded-lg border border-border bg-muted/40 p-3 sm:grid-cols-4 fade-in">
+                <NumberField
+                  label="Max pages"
+                  value={maxPages}
+                  onChange={setMaxPages}
+                  min={1}
+                  disabled={isRunning}
+                />
+                <NumberField
+                  label="Jobs per page"
+                  value={maxJobs}
+                  onChange={setMaxJobs}
+                  min={1}
+                  max={100}
+                  disabled={isRunning}
+                />
+                <NumberField
+                  label="Experience (years)"
+                  value={experienceYears}
+                  onChange={setExperienceYears}
+                  min={0}
+                  step={0.5}
+                  disabled={isRunning}
+                />
+                <NumberField
+                  label="Delay per job (ms)"
+                  value={delayMs}
+                  onChange={setDelayMs}
+                  min={800}
+                  step={100}
+                  disabled={isRunning}
+                />
+              </div>
+            )}
+
+            {/* Preferences in use */}
+            <div className="mt-3 flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
+              {prefDetails.length > 0 ? (
+                <>
+                  <span className="mr-0.5">Using your preferences:</span>
+                  {prefDetails.map((detail) => (
+                    <span
+                      key={detail}
+                      className="rounded-full bg-muted px-2 py-0.5 text-foreground"
+                    >
+                      {detail}
+                    </span>
+                  ))}
+                  <Link
+                    href={EDIT_PREFERENCES_HREF}
+                    className="ml-1 inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                  >
+                    <Pencil size={11} /> Edit
+                  </Link>
+                </>
+              ) : (
+                <Link
+                  href={EDIT_PREFERENCES_HREF}
+                  className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                >
+                  <SlidersHorizontal size={11} /> Set your job preferences to improve results
+                </Link>
+              )}
+            </div>
+
+            {isRunning && (
+              <div
+                className="mt-4 rounded-lg border border-primary/20 bg-primary/5 p-3"
+                aria-live="polite"
+              >
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-2 font-medium text-foreground">
+                    <Loader2 size={13} className="animate-spin text-primary" />
+                    Collecting jobs from LinkedIn…
+                  </span>
+                  <span className="tabular-nums text-muted-foreground">
+                    {collectedSoFar} / {maxApplications}
+                  </span>
+                </div>
+                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted">
+                  <div
+                    className="h-full rounded-full bg-primary transition-all duration-500"
+                    style={{
+                      width: `${Math.min(100, Math.max(6, (collectedSoFar / Math.max(1, maxApplications)) * 100))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {error && <Alert tone="danger">{error}</Alert>}
+            {!error && runState.status === 'error' && runState.error && (
+              <Alert tone="danger">Extension error: {runState.error}</Alert>
+            )}
+            {!error && applicationNotice && <Alert tone="success">{applicationNotice}</Alert>}
+          </div>
+        </>
+      )}
+
+      {applicationJob && (
+        <ApplyActivityView
+          job={applicationJob}
+          events={applicationEvents}
+          busy={applicationBusy}
+          onDismiss={dismissApplication}
+        />
+      )}
 
       {/* Results */}
       {jobs.length > 0 ? (
@@ -1320,7 +1466,11 @@ export default function AutoApplyPanel() {
                           </>
                         )}
                       </p>
-                      <MatchLabel score={score} status={job.match?.status} />
+                      <MatchLabel
+                        score={score}
+                        status={job.match?.status}
+                        prev={prevScores[job.job_id]}
+                      />
                       {failed && (
                         <p
                           className="mt-1 flex min-w-0 items-center gap-1 text-2xs text-danger"
@@ -1425,31 +1575,42 @@ export default function AutoApplyPanel() {
                           Apply
                         </button>
                       )}
-                      {tailoredUrls[job.job_id] ? (
-                        <a
-                          href={tailoredUrls[job.job_id]}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          title="Open the resume tailored to this job"
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-info/30 bg-info/5 px-3 py-1.5 text-2xs font-semibold text-info transition-colors hover:bg-info/10"
-                        >
-                          <ExternalLink size={12} />
-                          Open resume
-                        </a>
-                      ) : (
+                      <TailorResumeButton
+                        tailoredUrl={tailoredUrls[job.job_id]}
+                        tailoring={tailoringJobId === job.job_id}
+                        disabled={Boolean(tailoringJobId)}
+                        limitReached={tailorReached}
+                        remaining={
+                          'usage' in subscription
+                            ? subscription.usage.remaining?.tailor_resumes
+                            : undefined
+                        }
+                        limitTitle={
+                          'usage' in subscription
+                            ? tailorLimitReachedMessage(subscription.usage)
+                            : undefined
+                        }
+                        onTailor={() => handleTailor(job)}
+                        onUpgrade={() => setPaywallReason('tailor your resume')}
+                      />
+                      {tailoredResumeIds[job.job_id] != null && (
                         <button
                           type="button"
-                          onClick={() => handleTailor(job)}
-                          disabled={Boolean(tailoringJobId)}
-                          title="Generate a resume tailored to this job (needs an uploaded resume)"
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-3 py-1.5 text-2xs font-semibold text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+                          onClick={() =>
+                            void handleMatchWithTailored(tailoredResumeIds[job.job_id])
+                          }
+                          disabled={matching || isRunning || applicationBusy || autoRunning}
+                          title="Re-score every collected job against this tailored resume"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-primary/30 bg-primary/5 px-3 py-1.5 text-2xs font-semibold text-primary transition-colors hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
                         >
-                          {tailoringJobId === job.job_id ? (
+                          {rematchResumeId === tailoredResumeIds[job.job_id] ? (
                             <Loader2 size={12} className="animate-spin" />
                           ) : (
-                            <FileText size={12} />
+                            <Sparkles size={12} />
                           )}
-                          {tailoringJobId === job.job_id ? 'Tailoring…' : 'Tailor resume'}
+                          {rematchResumeId === tailoredResumeIds[job.job_id]
+                            ? 'Matching…'
+                            : 'Match all jobs with new resume'}
                         </button>
                       )}
                     </div>
@@ -1914,7 +2075,15 @@ function ScoreRing({ score }: { score: number | null }) {
   );
 }
 
-function MatchLabel({ score, status }: { score: number | null; status?: string }) {
+function MatchLabel({
+  score,
+  status,
+  prev,
+}: {
+  score: number | null;
+  status?: string;
+  prev?: number;
+}) {
   if (score == null) {
     return (
       <p className="mt-1.5 text-2xs text-muted-foreground">
@@ -1925,11 +2094,26 @@ function MatchLabel({ score, status }: { score: number | null; status?: string }
   const label =
     (status && MATCH_LABELS[status]) ||
     (score >= 70 ? 'Strong match' : score >= 55 ? 'Possible match' : 'Weak match');
+  // After re-scoring against a tailored resume, show how the score moved (it can go down).
+  const delta = typeof prev === 'number' && prev !== score ? score - prev : null;
   return (
-    <span
-      className={`mt-1.5 inline-flex items-center rounded-full border px-2 py-0.5 text-2xs font-medium ${scoreTone(score).pill}`}
-    >
-      {label}
+    <span className="mt-1.5 inline-flex flex-wrap items-center gap-1.5">
+      <span
+        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-2xs font-medium ${scoreTone(score).pill}`}
+      >
+        {label}
+      </span>
+      {delta != null && (
+        <span
+          className={`inline-flex items-center gap-0.5 text-2xs font-semibold tabular-nums ${
+            delta > 0 ? 'text-success' : 'text-danger'
+          }`}
+          title="Score with the new tailored resume vs. before"
+        >
+          {prev} → {score}
+          {delta > 0 ? ' ▲' : ' ▼'}
+        </span>
+      )}
     </span>
   );
 }

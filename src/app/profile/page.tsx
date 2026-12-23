@@ -10,7 +10,7 @@ export default function ProfilePage() {
         <div className="mb-6">
           <h1 className="text-xl font-semibold text-foreground">Profile</h1>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Your LinkedIn profile URL and saved answers to application questions
+            Your job platform, profile link, and saved answers to application questions
           </p>
         </div>
 

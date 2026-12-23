@@ -238,6 +238,7 @@ export default function BillingView() {
                     ['week', 'Weekly', plan.subscription_weekly_limit],
                     ['month', 'Monthly', plan.subscription_monthly_limit],
                     ['profiles', 'Resume profiles', plan.subscription_resume_profile_limit],
+                    ['tailor', 'Tailored resumes / mo', plan.subscription_tailor_resume_limit],
                   ].map(([key, label, value]) => (
                     <div key={String(key)} className="flex justify-between gap-2">
                       <dt>{label}</dt>

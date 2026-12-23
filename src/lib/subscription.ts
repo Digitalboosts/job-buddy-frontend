@@ -57,12 +57,10 @@ export function refreshSubscription(): Promise<SubscriptionState> {
         usage: { ...profile.subscription, has_subscription: profile.has_subscription },
       };
     })
-    .catch(
-      (error): SubscriptionState => ({
-        status: 'unknown',
-        error: error instanceof Error ? error.message : 'Could not load plan usage.',
-      })
-    )
+    .catch((error): SubscriptionState => ({
+      status: 'unknown',
+      error: error instanceof Error ? error.message : 'Could not load plan usage.',
+    }))
     .then((next) => {
       if (token !== getToken()) return LOADING;
       // A POST/429 that finished after this GET started contains newer usage.
@@ -128,6 +126,42 @@ export function formatResetAt(value?: string) {
 
 export function limitReachedMessage(usage: SubscriptionUsage) {
   return `Limit reached, resets at ${formatResetAt(usage.resets_at?.day)}.`;
+}
+
+// Tailored resumes left this month. null means unlimited; undefined if the backend did not send the
+// field yet (treated as "not blocked" by the callers below).
+export function tailorResumesLeft(usage: SubscriptionUsage): number | null | undefined {
+  return usage.remaining?.tailor_resumes;
+}
+
+// Only 0 blocks the tailor action — null (unlimited) and undefined (field absent) do not.
+export function tailorLimitReached(usage: SubscriptionUsage) {
+  return usage.remaining?.tailor_resumes === 0;
+}
+
+export function tailorLimitReachedMessage(usage: SubscriptionUsage) {
+  return `Monthly tailored resume limit reached, resets ${formatResetAt(usage.resets_at?.month)}.`;
+}
+
+// How many of `requested` jobs can be tailored right now. The tailor API is all-or-nothing: if a
+// batch asks for more than what's left, it returns 429 and generates NOTHING. So any single-click
+// "tailor all" / auto-apply flow must cap its batch to this before calling tailorResume(), rather
+// than sending every job and losing the whole request.
+// null limit (unlimited) or an absent field means "no cap" — tailor all `requested`.
+export function tailorableCount(usage: SubscriptionUsage, requested: number) {
+  const left = usage.remaining?.tailor_resumes;
+  if (left === null || left === undefined) return requested;
+  return Math.max(0, Math.min(requested, left));
+}
+
+// Message for when a batch had to be trimmed to fit the remaining quota (future "tailor all" flow).
+export function tailorBatchCappedMessage(
+  requested: number,
+  allowed: number,
+  usage: SubscriptionUsage
+) {
+  if (allowed === 0) return tailorLimitReachedMessage(usage);
+  return `Tailoring ${allowed} of ${requested} job${requested === 1 ? '' : 's'} — only ${allowed} tailored resume${allowed === 1 ? '' : 's'} left this month.`;
 }
 
 export function formatLimit(value: number | null) {
