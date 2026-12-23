@@ -682,6 +682,7 @@ function Pricing() {
                   {formatLimit(plan.subscription_monthly_limit)} / month
                 </p>
                 <p>{formatLimit(plan.subscription_resume_profile_limit)} resume profiles</p>
+                <p>{formatLimit(plan.subscription_tailor_resume_limit)} tailored resumes / month</p>
               </div>
               <ul>
                 {plan.subscription_features.map((feature) => (

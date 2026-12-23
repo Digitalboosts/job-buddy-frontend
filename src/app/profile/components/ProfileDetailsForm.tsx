@@ -1,9 +1,12 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { ListChecks, Loader2, MessageSquareText, Plus, Save, Trash2 } from 'lucide-react';
-import LinkedInConnect from '@/components/LinkedInConnect';
+import { Layers, ListChecks, Loader2, MessageSquareText, Plus, Save, Trash2 } from 'lucide-react';
+import ExtensionProfileConnect from '@/components/ExtensionProfileConnect';
+import ProfileLinkConnect from '@/components/ProfileLinkConnect';
+import PlatformSelect from '@/components/PlatformSelect';
 import { getProfileDetails, saveProfileDetails, type ProfileDetails } from '@/lib/api';
+import { PLATFORMS, getPlatform, platformProfileUrl, type PlatformId } from '@/lib/platforms';
 import { useTopLoading } from '@/components/ui/TopLoadingBar';
 import { ProfileFormSkeleton } from '@/components/ui/PageSkeletons';
 import { isRequiredQuestion, parseAnswer } from '@/lib/applicationQuestions';
@@ -39,8 +42,32 @@ function toRows(details: ProfileDetails): AnswerRow[] {
 const MAX_QUESTIONS = 50;
 const MAX_CHARS = 2000;
 
+function emptyUrls(): Record<PlatformId, string> {
+  return PLATFORMS.reduce(
+    (map, platform) => {
+      map[platform.id] = '';
+      return map;
+    },
+    {} as Record<PlatformId, string>
+  );
+}
+
+function urlsFromDetails(details: ProfileDetails): Record<PlatformId, string> {
+  return PLATFORMS.reduce(
+    (map, platform) => {
+      map[platform.id] = platformProfileUrl(details, platform.id);
+      return map;
+    },
+    {} as Record<PlatformId, string>
+  );
+}
+
 export default function ProfileDetailsForm() {
-  const [linkedinUrl, setLinkedinUrl] = useState('');
+  // One entry per platform in the registry; grows automatically as platforms are added.
+  const [urls, setUrls] = useState<Record<PlatformId, string>>(() => emptyUrls());
+  const [selectedProfile, setSelectedProfile] = useState<PlatformId | null>(null);
+  // The platform whose selection is being saved, so its card can show a spinner.
+  const [savingSelection, setSavingSelection] = useState<PlatformId | null>(null);
   const [required, setRequired] = useState<RequiredAnswers>(() => toRequiredAnswers());
   const [showRequiredErrors, setShowRequiredErrors] = useState(false);
   const [rows, setRows] = useState<AnswerRow[]>([]);
@@ -53,10 +80,38 @@ export default function ProfileDetailsForm() {
   useTopLoading(loading || saving);
 
   const applyDetails = (details: ProfileDetails) => {
-    setLinkedinUrl(details.linkedin_profile_url || '');
+    applyProfileFields(details);
     setRequired(toRequiredAnswers(details.application_answers));
     setRows(toRows(details));
     setDeleted([]);
+  };
+
+  // The platform fields only. Used by inline saves (select a platform, connect a link) so a save
+  // never discards question edits that haven't been submitted yet.
+  const applyProfileFields = (details: ProfileDetails) => {
+    setUrls(urlsFromDetails(details));
+    setSelectedProfile(details.selected_profile ?? null);
+  };
+
+  const setPlatformUrl = (id: PlatformId, url: string) =>
+    setUrls((prev) => ({ ...prev, [id]: url }));
+
+  const handleSelectPlatform = async (platform: PlatformId) => {
+    if (platform === selectedProfile || savingSelection) return;
+    const previous = selectedProfile;
+    setSelectedProfile(platform); // optimistic
+    setSavingSelection(platform);
+    setError('');
+    setNotice('');
+    try {
+      const details = await saveProfileDetails({ selected_profile: platform });
+      applyProfileFields(details);
+    } catch (err) {
+      setSelectedProfile(previous);
+      setError(err instanceof Error ? err.message : 'Could not save your platform choice.');
+    } finally {
+      setSavingSelection(null);
+    }
   };
 
   useEffect(() => {
@@ -89,7 +144,10 @@ export default function ProfileDetailsForm() {
   };
 
   const addRow = () => {
-    setRows((prev) => [...prev, { id: nextRowId++, savedQuestion: null, question: '', answer: '' }]);
+    setRows((prev) => [
+      ...prev,
+      { id: nextRowId++, savedQuestion: null, question: '', answer: '' },
+    ]);
   };
 
   const handleSave = async (event: React.FormEvent) => {
@@ -138,10 +196,9 @@ export default function ProfileDetailsForm() {
 
     setSaving(true);
     try {
-      const details = await saveProfileDetails({
-        linkedin_profile_url: linkedinUrl.trim() || null,
-        questions,
-      });
+      // Profile links and the platform choice save on their own (inline), so this submit only
+      // sends the questions — re-sending a locked link here would risk a needless 409.
+      const details = await saveProfileDetails({ questions });
       applyDetails(details);
       setNotice('Profile details saved.');
     } catch (err) {
@@ -153,11 +210,57 @@ export default function ProfileDetailsForm() {
 
   if (loading) return <ProfileFormSkeleton />;
 
+  // Which connect card to show: the chosen platform, or — before a choice is made — the first one
+  // whose link is already saved, so an existing user still sees their connection.
+  const connectId: PlatformId | null =
+    selectedProfile ?? PLATFORMS.find((platform) => urls[platform.id])?.id ?? null;
+  const connectPlatform = connectId ? getPlatform(connectId) : null;
+  const connectedUrlMap = PLATFORMS.reduce(
+    (map, platform) => {
+      map[platform.id] = Boolean(urls[platform.id]);
+      return map;
+    },
+    {} as Record<PlatformId, boolean>
+  );
+
   return (
     <form onSubmit={handleSave} className="card p-5 sm:p-6 fade-in space-y-6">
       <div>
-        <p className="mb-1 text-xs font-medium text-muted-foreground">LinkedIn</p>
-        <LinkedInConnect value={linkedinUrl} onConnected={setLinkedinUrl} />
+        <h2 className="text-sm font-semibold text-foreground flex items-center gap-2">
+          <Layers size={15} className="text-primary" />
+          Your job platform
+        </h2>
+        <p className="text-xs text-muted-foreground mt-0.5 mb-3">
+          Pick where you apply. JobBuddy searches and applies on this platform, and uses its profile
+          link. You can switch any time.
+        </p>
+        <PlatformSelect
+          value={selectedProfile}
+          onChange={handleSelectPlatform}
+          connected={connectedUrlMap}
+          busy={savingSelection}
+        />
+
+        <div className="mt-3">
+          {connectPlatform === null ? (
+            <p className="rounded-xl border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
+              Choose a platform above to connect your profile link.
+            </p>
+          ) : connectPlatform.connect.kind === 'extension' ? (
+            // Read automatically by the browser extension (LinkedIn, Indeed).
+            <ExtensionProfileConnect
+              platform={connectPlatform}
+              value={urls[connectPlatform.id]}
+              onConnected={(url) => setPlatformUrl(connectPlatform.id, url)}
+            />
+          ) : (
+            <ProfileLinkConnect
+              platform={connectPlatform}
+              value={urls[connectPlatform.id]}
+              onConnected={(url) => setPlatformUrl(connectPlatform.id, url)}
+            />
+          )}
+        </div>
       </div>
 
       <div>
@@ -201,7 +304,10 @@ export default function ProfileDetailsForm() {
         ) : (
           <div className="space-y-2">
             {rows.map((row) => (
-              <div key={row.id} className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2 items-start">
+              <div
+                key={row.id}
+                className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2 items-start"
+              >
                 <input
                   type="text"
                   value={row.question}

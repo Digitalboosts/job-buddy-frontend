@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { Crown, RefreshCw } from 'lucide-react';
+import { Crown, FileText, RefreshCw } from 'lucide-react';
 import {
   useSubscription,
   refreshSubscription,
@@ -77,6 +77,14 @@ export default function PlanUsageSummary({ showManageLink = true }: { showManage
           </div>
         ))}
       </div>
+      {usage.limits?.tailor_resumes !== undefined && (
+        <TailorResumeUsage
+          limit={usage.limits.tailor_resumes}
+          used={usage.used?.tailor_resumes ?? 0}
+          remaining={usage.remaining?.tailor_resumes ?? 0}
+          resetsAt={usage.resets_at?.month}
+        />
+      )}
       <p
         className={`border-t border-border px-5 py-3 text-xs ${usage.can_apply === 0 ? 'text-danger' : 'text-muted-foreground'}`}
         role="status"
@@ -91,5 +99,74 @@ export default function PlanUsageSummary({ showManageLink = true }: { showManage
         )}
       </p>
     </section>
+  );
+}
+
+// Monthly tailored-resume quota with a progress bar. limit === null means unlimited.
+function TailorResumeUsage({
+  limit,
+  used,
+  remaining,
+  resetsAt,
+}: {
+  limit: number | null;
+  used: number;
+  remaining: number;
+  resetsAt?: string;
+}) {
+  const unlimited = limit === null;
+  const reached = !unlimited && remaining <= 0;
+  const low =
+    !unlimited && !reached && remaining <= Math.max(1, Math.round((limit as number) * 0.2));
+  const pct = unlimited
+    ? 0
+    : Math.min(100, Math.round((used / Math.max(1, limit as number)) * 100));
+  const barColor = reached ? 'bg-danger' : low ? 'bg-warning' : 'bg-primary';
+  const countColor = reached ? 'text-danger' : low ? 'text-warning' : 'text-foreground';
+
+  return (
+    <div className="border-t border-border px-5 py-4">
+      <div className="flex items-center justify-between gap-3">
+        <p className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+          <FileText size={13} className="text-muted-foreground" />
+          Tailored resumes
+        </p>
+        <p className={`text-xs font-semibold tabular-nums ${countColor}`}>
+          {unlimited ? (
+            'Unlimited'
+          ) : (
+            <>
+              {remaining} <span className="font-normal text-muted-foreground">/ {limit} left</span>
+            </>
+          )}
+        </p>
+      </div>
+      {!unlimited && (
+        <div
+          className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-muted"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={limit as number}
+          aria-valuenow={used}
+          aria-label="Tailored resumes used this month"
+        >
+          <div className={`h-full rounded-full ${barColor}`} style={{ width: `${pct}%` }} />
+        </div>
+      )}
+      <p className={`mt-2 text-2xs ${reached ? 'text-danger' : 'text-muted-foreground'}`}>
+        {reached ? (
+          <>
+            Monthly limit reached, resets {formatResetAt(resetsAt)}.{' '}
+            <Link href="/billing" className="font-semibold text-primary underline">
+              Upgrade
+            </Link>
+          </>
+        ) : unlimited ? (
+          'No monthly limit on your plan.'
+        ) : (
+          `${used} used this month · resets ${formatResetAt(resetsAt)}.`
+        )}
+      </p>
+    </div>
   );
 }

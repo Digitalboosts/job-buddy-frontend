@@ -21,13 +21,23 @@ export interface SubscriptionUsage {
     week: number | null;
     month: number | null;
     resume_profiles: number | null;
+    // Monthly tailored-resume cap. null means unlimited.
+    tailor_resumes: number | null;
   };
-  used: { day: number; week: number; month: number; resume_profiles: number };
+  used: {
+    day: number;
+    week: number;
+    month: number;
+    resume_profiles: number;
+    tailor_resumes: number;
+  };
   remaining: {
     day: number | null;
     week: number | null;
     month: number | null;
     resume_profiles: number | null;
+    // Tailored resumes left this month. 0 means the tailor action is out of quota; null is unlimited.
+    tailor_resumes: number | null;
   };
   resets_at: { day: string; week: string; month: string };
   can_apply: number | null;
@@ -56,13 +66,26 @@ export function clearToken() {
 export class ApiError extends Error {
   status: number;
   usage?: SubscriptionUsage;
+  /** Seconds to wait before retrying, from the `Retry-After` header (e.g. on a 503 "busy"). */
+  retryAfter?: number;
 
-  constructor(message: string, status: number, usage?: SubscriptionUsage) {
+  constructor(message: string, status: number, usage?: SubscriptionUsage, retryAfter?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.usage = usage;
+    this.retryAfter = retryAfter;
   }
+}
+
+/** Parses a `Retry-After` header (delay-seconds or HTTP-date) into whole seconds from now. */
+function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, Math.round(seconds));
+  const when = Date.parse(value);
+  if (!Number.isNaN(when)) return Math.max(0, Math.round((when - Date.now()) / 1000));
+  return undefined;
 }
 
 async function apiFetch<T>(path: string, options: RequestInit = {}, auth = false): Promise<T> {
@@ -113,7 +136,12 @@ async function apiFetch<T>(path: string, options: RequestInit = {}, auth = false
     );
   }
   if (!response.ok || message) {
-    throw new ApiError(message || `Request failed (${response.status}).`, response.status, usage);
+    throw new ApiError(
+      message || `Request failed (${response.status}).`,
+      response.status,
+      usage,
+      parseRetryAfter(response.headers.get('Retry-After'))
+    );
   }
   return data as T;
 }
@@ -337,16 +365,37 @@ export interface MatchableJob {
   [key: string]: unknown;
 }
 
-/** Scores jobs against a resume profile; the default profile when profileId is left out. */
-export function matchJobs(jobs: MatchableJob[], profileId?: number | null) {
-  return apiFetch<{ jobs: MatchableJob[] }>(
-    '/jobs/match/',
-    {
-      method: 'POST',
-      body: JSON.stringify(profileId ? { profile_id: profileId, jobs } : { jobs }),
-    },
-    true
-  );
+/**
+ * Scores jobs against a resume; the default profile when nothing is passed.
+ * Pass tailoredResumeId (from a tailorResume() response) to score against that tailored resume
+ * instead — it takes precedence over profileId. 1–100 jobs per call; each needs a unique job_id.
+ */
+export async function matchJobs(
+  jobs: MatchableJob[],
+  profileId?: number | null,
+  tailoredResumeId?: number | null
+) {
+  const payload =
+    tailoredResumeId != null
+      ? { tailored_resume_id: tailoredResumeId, jobs }
+      : profileId
+        ? { profile_id: profileId, jobs }
+        : { jobs };
+  const body = JSON.stringify(payload);
+  const call = () =>
+    apiFetch<{ jobs: MatchableJob[] }>('/jobs/match/', { method: 'POST', body }, true);
+  try {
+    return await call();
+  } catch (e) {
+    // 503 means the matching service is busy; its Retry-After header says how long to wait.
+    // Retry once after that delay (capped so the UI never hangs too long) before surfacing it.
+    if (e instanceof ApiError && e.status === 503) {
+      const waitSeconds = Math.min(e.retryAfter ?? 2, 10);
+      await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+      return call();
+    }
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -489,12 +538,72 @@ export function healthCheck() {
   return apiFetch<{ application: string; status: string }>('/test/app/', { method: 'GET' });
 }
 
+// A job to tailor the resume for. The backend sends the whole object to the AI, so send as much
+// as is known; job_id is recommended (it names the file and is echoed back for multi-job requests).
+export interface TailorResumeJob {
+  job_id?: string;
+  [key: string]: unknown;
+}
+
+export interface TailorResumeResponse {
+  message: string;
+  /** Single-job request: a direct, time-limited link to the tailored PDF. */
+  file_url?: string;
+  /** Single-job request: the new resume's id — pass to matchJobs() to re-score all jobs. */
+  tailored_resume_id?: number;
+  /** Multi-job request: one entry per job, each with its own tailored_resume_id. */
+  files?: { job_id: string; file_url: string; tailored_resume_id?: number }[];
+}
+
+/** The tailored_resume_id for the first (or only) job in a tailor response, if present. */
+export function tailoredResumeIdOf(result: TailorResumeResponse): number | undefined {
+  return result.tailored_resume_id ?? result.files?.[0]?.tailored_resume_id;
+}
+
+/**
+ * Backend: POST /resume/tailor/ — generate a tailored resume PDF for 1–20 jobs, using the user's
+ * already-uploaded resume. Requires a resume (404 otherwise). Can be slow (AI + PDF per job), so
+ * callers must show a loading state and not set a short timeout.
+ *
+ * Each job uses 1 from the monthly tailored-resume quota. The quota is enforced all-or-nothing:
+ * if the batch exceeds what's left, the API returns 429 and generates nothing. So a multi-job /
+ * "tailor all" caller must first cap its batch with tailorableCount() (see src/lib/subscription).
+ */
+export async function tailorResume(payload: {
+  job: TailorResumeJob | TailorResumeJob[];
+  profile_id?: number;
+}) {
+  const body = JSON.stringify(payload);
+  const call = () =>
+    apiFetch<TailorResumeResponse>('/resume/tailor/', { method: 'POST', body }, true);
+  try {
+    return await call();
+  } catch (e) {
+    // The tailor step (an AI call + a PDF build) fails transiently often enough that the backend
+    // itself says "Please try again" on 500/502. Retry once after a short pause before surfacing it.
+    // 503 ("not configured") is a persistent config error — don't retry that.
+    if (e instanceof ApiError && (e.status === 500 || e.status === 502)) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      return call();
+    }
+    throw e;
+  }
+}
+
 export type ProfileAnswer = string | number | boolean;
+
+// The job platform the user applies on. Saved on the profile so the whole app (profile links,
+// the dashboard job board) agrees on one choice; changeable at any time.
+export type SelectedProfile = 'linkedin' | 'indeed';
 
 export interface ProfileDetails {
   id?: number;
   user_id: number;
   linkedin_profile_url: string | null;
+  // The user's Indeed profile link. Like LinkedIn's, it cannot be changed or cleared once saved.
+  indeed_profile_url: string | null;
+  // Which platform the user picked, or null when they haven't chosen yet.
+  selected_profile: SelectedProfile | null;
   application_answers: Record<string, ProfileAnswer>;
   created_at?: string;
   updated_at?: string;
@@ -506,6 +615,8 @@ export function getProfileDetails() {
 
 export function saveProfileDetails(payload: {
   linkedin_profile_url?: string | null;
+  indeed_profile_url?: string | null;
+  selected_profile?: SelectedProfile | null;
   questions?: { question: string; answer: ProfileAnswer | null }[];
 }) {
   return apiFetch<ProfileDetails>(
@@ -609,6 +720,8 @@ export interface SubscriptionPlan {
   subscription_day_limit: number | null;
   subscription_weekly_limit: number | null;
   subscription_resume_profile_limit: number | null;
+  // Tailored resumes allowed per month. null means unlimited.
+  subscription_tailor_resume_limit: number | null;
   subscription_status: 'active' | 'inactive';
   subscription_features: string[];
 }
