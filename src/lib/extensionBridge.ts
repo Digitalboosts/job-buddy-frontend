@@ -86,6 +86,17 @@ export function jobPlatform(job: Pick<CollectedJob, 'platform'>): JobPlatform {
   return job.platform ?? DEFAULT_PLATFORM;
 }
 
+// Boards whose apply form the extension can drive end-to-end, so auto-pilot (collect → match →
+// apply) is offered for them; every other board only collects jobs for manual review. LinkedIn
+// always submits; Indeed's walker submits only when Auto-submit is on, otherwise it fills the form
+// and stops at the review step for the user to submit.
+export const AUTO_APPLY_PLATFORMS: readonly JobPlatform[] = ['linkedin', 'indeed'];
+
+/** Whether auto-pilot can apply on this board, not just collect jobs for review. */
+export function supportsAutoApply(platform: JobPlatform): boolean {
+  return AUTO_APPLY_PLATFORMS.includes(platform);
+}
+
 // Hostname fragments that map an external job URL to the adapter the extension should run. Search
 // results are company/ATS pages rather than collected LinkedIn jobs, so the platform is read from
 // the posting URL; anything unrecognised falls back to the extension's generic form-filler.

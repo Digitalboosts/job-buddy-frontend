@@ -10,6 +10,7 @@ import {
   ChevronDown,
   Download,
   ExternalLink,
+  FileText,
   Inbox,
   Loader2,
   MapPin,
@@ -40,6 +41,7 @@ import {
   clearApplicationState,
   DEFAULT_PLATFORM,
   PLATFORM_LABELS,
+  supportsAutoApply,
   type ApplicationBackendContext,
   type ApplicationProfile,
   type ApplicationStatus,
@@ -280,6 +282,15 @@ export default function AutoApplyPanel() {
   // The user agreed, in this auto-pilot run, to apply to jobs under LOW_MATCH_SCORE.
   const autoLowMatchAllowed = useRef(false);
   const [lowMatchConfirm, setLowMatchConfirm] = useState<LowMatchConfirm | null>(null);
+  // Resume tailoring in auto-pilot: asked once per run whether to generate ONE tailored resume and
+  // apply to every job with it (not a new resume per job). `asked` guards the one-time prompt;
+  // `allowed` is the user's answer; `tailorConsent` opens the prompt. The run's single tailored
+  // resume link is cached in `autoTailoredUrl`, generated at most once (`autoTailoredTried`).
+  const autoTailorAsked = useRef(false);
+  const autoTailorAllowed = useRef(false);
+  const [tailorConsent, setTailorConsent] = useState(false);
+  const autoTailoredUrl = useRef('');
+  const autoTailoredTried = useRef(false);
   const autoStep = useRef(false);
   const stateRevision = useRef(0);
   const restoredLimit = useRef(false);
@@ -305,9 +316,10 @@ export default function AutoApplyPanel() {
   // The monthly tailored-resume cap is separate from the daily apply quota.
   const tailorReached = 'usage' in subscription && tailorLimitReached(subscription.usage);
   const isPaid = subscription.status === 'active';
-  // Auto-apply drives the platform's apply flow, which only LinkedIn implements today. On other
-  // boards the panel still collects jobs for manual review, but does not auto-apply.
-  const autoEnabled = isPaid && autoPilot && platform === 'linkedin';
+  // Auto-apply drives the platform's apply flow, which the extension implements for LinkedIn and
+  // Indeed today. On boards without an apply adapter the panel still collects jobs for manual
+  // review, but does not auto-apply.
+  const autoEnabled = isPaid && autoPilot && supportsAutoApply(platform);
   const autoRunning = autoPhase !== 'idle';
   // Whether the bot may press Submit for the currently selected board (per-platform default).
   const autoSubmit = autoSubmitMap[platform] ?? autoSubmitDefault(platform);
@@ -595,6 +607,11 @@ export default function AutoApplyPanel() {
         autoSawRun.current = false;
         autoTried.current = new Set();
         autoLowMatchAllowed.current = false;
+        autoTailorAsked.current = false;
+        autoTailorAllowed.current = false;
+        autoTailoredUrl.current = '';
+        autoTailoredTried.current = false;
+        setTailorConsent(false);
         setAutoPhase('collecting');
         setApplicationNotice('Auto-pilot started: finding jobs on LinkedIn…');
       }
@@ -745,7 +762,45 @@ export default function AutoApplyPanel() {
     }
   };
 
-  const handleApplyJob = async (job: CollectedJob): Promise<boolean> => {
+  // Auto-pilot: generate ONE tailored resume for the whole run — tailored to `job` (the best match,
+  // applied first) — and reuse its link on every application, instead of tailoring a new resume per
+  // job. Generated at most once; returns the shared link (or '' if it couldn't be made, in which
+  // case the run applies with the base resume rather than stalling).
+  const ensureAutoTailoredResume = async (job: CollectedJob): Promise<string> => {
+    if (autoTailoredUrl.current) return autoTailoredUrl.current;
+    if (autoTailoredTried.current) return '';
+    autoTailoredTried.current = true;
+    if ('usage' in subscription && tailorLimitReached(subscription.usage)) return '';
+    setTailoringJobId(job.job_id);
+    setApplicationNotice('Auto-pilot: writing one tailored resume to apply with…');
+    try {
+      const result = await tailorResume({
+        job: jobForTailor(job),
+        ...(profileId ? { profile_id: profileId } : {}),
+      });
+      const url = result.file_url ?? result.files?.[0]?.file_url ?? '';
+      if (!url) return '';
+      autoTailoredUrl.current = url;
+      // Record it on the job it was tailored from, so its card shows "Open resume" too.
+      setTailoredUrls((prev) => ({ ...prev, [job.job_id]: url }));
+      const resumeId = tailoredResumeIdOf(result);
+      if (typeof resumeId === 'number') {
+        setTailoredResumeIds((prev) => ({ ...prev, [job.job_id]: resumeId }));
+      }
+      void refreshSubscription();
+      return url;
+    } catch {
+      // Any tailor failure: don't derail the run — apply with the base resume instead.
+      return '';
+    } finally {
+      setTailoringJobId('');
+    }
+  };
+
+  const handleApplyJob = async (
+    job: CollectedJob,
+    tailoredUrlOverride?: string
+  ): Promise<boolean> => {
     // A failed attempt already counts toward the batch limit, so only the plan quota blocks a retry.
     const retrying = job.application_status === 'error';
     if (
@@ -784,8 +839,9 @@ export default function AutoApplyPanel() {
         buildApplicationBackend(),
         maxApplications,
         autoSubmit,
-        // If this job was tailored, upload the tailored resume at the form's resume step.
-        tailoredUrls[job.job_id]
+        // If this job was tailored, upload the tailored resume at the form's resume step. In
+        // auto-pilot the freshly generated link is passed in directly (state hasn't settled yet).
+        tailoredUrlOverride ?? tailoredUrls[job.job_id]
       );
       // Drop polls sent before the bot started so auto-pilot can't start a second job.
       stateRevision.current++;
@@ -855,12 +911,23 @@ export default function AutoApplyPanel() {
 
   // Auto-pilot step 3: apply to every collected job one at a time, best matches first.
   useEffect(() => {
-    if (autoPhase !== 'applying' || autoStep.current || lowMatchConfirm) return;
+    if (autoPhase !== 'applying' || autoStep.current || lowMatchConfirm || tailorConsent) return;
     if (applyingJobId || matching || isRunning) return;
     if (BUSY_APPLICATION_STATUSES.includes(applicationStatus)) return;
     autoStep.current = true;
     void (async () => {
       try {
+        // Ask once per run — before the first job — whether to write a tailored resume for every
+        // job. Only offered when a base resume exists and the monthly tailor quota isn't spent;
+        // otherwise auto-pilot silently applies with the base resume.
+        if (!autoTailorAsked.current) {
+          autoTailorAsked.current = true;
+          if (resume && !tailorReached) {
+            setTailorConsent(true);
+            return; // The dialog's answer resumes the applying phase.
+          }
+          autoTailorAllowed.current = false;
+        }
         // A popup the bot could not answer would block the queue; skip that job.
         if (applicationStatus === 'needs_answers') {
           await clearApplicationState().catch(() => undefined);
@@ -901,7 +968,12 @@ export default function AutoApplyPanel() {
           return;
         }
         autoTried.current.add(next.job_id);
-        if (!(await handleApplyJob(next))) setAutoPhase('idle');
+        // When allowed, apply with the run's single tailored resume (generated once, on the first
+        // job); every later job reuses that same resume. '' falls back to the base resume.
+        const tailoredUrl = autoTailorAllowed.current
+          ? (await ensureAutoTailoredResume(next)) || undefined
+          : undefined;
+        if (!(await handleApplyJob(next, tailoredUrl))) setAutoPhase('idle');
       } finally {
         autoStep.current = false;
       }
@@ -915,6 +987,7 @@ export default function AutoApplyPanel() {
     jobs,
     applyLimitReached,
     lowMatchConfirm,
+    tailorConsent,
   ]);
 
   // Apply and Retry ask first for a job under the low-match score.
@@ -941,6 +1014,15 @@ export default function AutoApplyPanel() {
       );
     }
     setLowMatchConfirm(null);
+  };
+
+  // The one-time answer to "tailor a resume for every job?". Remembered for the whole run, so
+  // auto-pilot never asks again per job; closing the dialog any other way counts as No.
+  const confirmTailorConsent = (allow: boolean) => {
+    autoTailorAllowed.current = allow;
+    setTailorConsent(false);
+    if (allow)
+      setApplicationNotice('Auto-pilot: one tailored resume will be used to apply to every job.');
   };
 
   const scoredCount = jobs.filter((job) => job.match?.score != null).length;
@@ -991,8 +1073,8 @@ export default function AutoApplyPanel() {
                 </h2>
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   {autoEnabled
-                    ? 'Auto-pilot is on: one click finds jobs, scores them against your resume and applies only to 55%+ matches.'
-                    : 'Search LinkedIn, match jobs with your resume, then apply in one click.'}
+                    ? `Auto-pilot is on: one click finds ${PLATFORM_LABELS[platform]} jobs, scores them against your resume and applies only to 55%+ matches.`
+                    : `Search ${PLATFORM_LABELS[platform]}, match jobs with your resume, then apply in one click.`}
                 </p>
               </div>
             </div>
@@ -1028,9 +1110,9 @@ export default function AutoApplyPanel() {
                   </button>
                 ))}
               </div>
-              {platform !== 'linkedin' && (
+              {!supportsAutoApply(platform) && (
                 <span className="text-xs text-muted-foreground">
-                  Collects jobs for review · auto-apply is LinkedIn-only for now
+                  Collects jobs for review · auto-apply isn&apos;t supported on this board yet
                 </span>
               )}
             </div>
@@ -1636,6 +1718,11 @@ export default function AutoApplyPanel() {
       />
       <DailyLimitDialog notice={dailyLimitNotice} onClose={() => setDailyLimitNotice(null)} />
       <LowMatchDialog confirm={lowMatchConfirm} onAnswer={confirmLowMatch} />
+      <TailorConsentDialog
+        open={tailorConsent}
+        jobCount={jobs.filter((job) => job.url && !job.application_status).length}
+        onAnswer={confirmTailorConsent}
+      />
     </section>
   );
 }
@@ -1689,6 +1776,62 @@ function LowMatchDialog({
               className="btn-primary flex-1 justify-center py-2.5"
             >
               Yes, apply
+            </button>
+          </div>
+        </DialogPanel>
+      </div>
+    </Dialog>
+  );
+}
+
+// Auto-pilot's one-time "apply with a tailored resume?" prompt. Asked once at the start of the
+// apply phase: one resume is generated and reused on every job, so generation needs the user's OK
+// only once — never per job.
+function TailorConsentDialog({
+  open,
+  jobCount,
+  onAnswer,
+}: {
+  open: boolean;
+  jobCount: number;
+  onAnswer: (allow: boolean) => void;
+}) {
+  const count = jobCount || 1;
+  return (
+    // Closing the dialog any other way counts as No — apply with the base resume.
+    <Dialog open={open} onClose={() => onAnswer(false)} className="fixed inset-0 z-50">
+      <div className="fixed inset-0 bg-black/50 backdrop-blur-sm" aria-hidden="true" />
+      <div className="fixed inset-0 flex items-center justify-center p-4">
+        <DialogPanel className="relative w-full max-w-sm rounded-2xl border border-border bg-card p-6 shadow-2xl">
+          <button
+            onClick={() => onAnswer(false)}
+            className="absolute right-3 top-3 rounded-md p-1 text-muted-foreground"
+            aria-label="Close"
+          >
+            <X size={16} />
+          </button>
+          <FileText size={26} className="mb-4 text-primary" />
+          <DialogTitle className="text-lg font-semibold text-foreground">
+            Apply with a tailored resume?
+          </DialogTitle>
+          <p className="mt-2 text-sm text-muted-foreground">
+            Auto-pilot will generate <span className="font-medium text-foreground">one</span>{' '}
+            tailored resume and use it to apply to all {count} job{count === 1 ? '' : 's'}, instead
+            of your base resume. It uses a single tailored-resume credit from your monthly plan.
+            You&apos;re asked only once — this choice covers the whole run.
+          </p>
+          <div className="mt-5 flex gap-2">
+            <button
+              onClick={() => onAnswer(false)}
+              className="btn-ghost flex-1 justify-center py-2.5"
+            >
+              No, use base resume
+            </button>
+            <button
+              onClick={() => onAnswer(true)}
+              className="btn-primary flex-1 justify-center py-2.5"
+            >
+              Yes, tailor once
             </button>
           </div>
         </DialogPanel>
@@ -1764,13 +1907,13 @@ function DailyLimitDialog({
 const EDIT_PREFERENCES_HREF = '/onboarding?new=1&step=preferences';
 
 const STEPS = [
-  { title: 'Find jobs', hint: 'Search LinkedIn' },
+  { title: 'Find jobs', hint: 'Search the job board' },
   { title: 'Match', hint: 'Score against your resume' },
   { title: 'Apply', hint: 'One click per job' },
 ];
 
 const AUTO_STEPS = [
-  { title: 'Find jobs', hint: 'Search LinkedIn' },
+  { title: 'Find jobs', hint: 'Search the job board' },
   { title: 'Match', hint: 'Automatic resume scoring' },
   { title: 'Apply', hint: 'Automatic for 55%+ matches' },
 ];
