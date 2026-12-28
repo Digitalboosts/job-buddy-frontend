@@ -9,6 +9,7 @@ import {
   Maximize2,
   Minimize2,
   Send,
+  Square,
   Video,
   X,
 } from 'lucide-react';
@@ -78,11 +79,18 @@ export default function ApplyActivityView({
   events,
   busy,
   onDismiss,
+  onStop,
 }: {
   job: ApplyActivityJob;
   events: ApplyEvent[];
   busy: boolean;
   onDismiss: () => void;
+  /**
+   * Abort the application that is in flight. When provided, a Stop button shows while the bot is
+   * working so the user can cancel mid-apply; the parent is responsible for telling the extension
+   * to stop and tearing down its own watch. Omit it to hide the button.
+   */
+  onStop?: () => void | Promise<void>;
 }) {
   const last = events[events.length - 1];
   const finalStatus = last?.status;
@@ -94,6 +102,19 @@ export default function ApplyActivityView({
   // frame once it finishes. Keeps the newest non-empty frame to avoid flashing to blank.
   const [frame, setFrame] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
+
+  // Tracks a user-initiated stop so the panel reads "Stopping…" then "Application stopped",
+  // whatever the extension's last status was. The parent does the real aborting in onStop.
+  const [stopping, setStopping] = useState(false);
+  const handleStop = async () => {
+    if (stopping || !onStop) return;
+    setStopping(true);
+    try {
+      await onStop();
+    } catch {
+      // Best-effort: the panel still reflects the stop even if the extension was slow to answer.
+    }
+  };
 
   useEffect(() => {
     if (!busy) return;
@@ -124,27 +145,35 @@ export default function ApplyActivityView({
     return () => clearTimeout(timer);
   }, [busy]);
 
-  const headline = busy
-    ? 'Applying through the extension'
-    : done
-      ? 'Applied through the extension'
-      : failed
-        ? 'Application stopped'
-        : handedOff
-          ? 'Finish the application in the extension'
-          : 'Application finished';
+  const headline = stopping
+    ? busy
+      ? 'Stopping the application…'
+      : 'Application stopped'
+    : busy
+      ? 'Applying through the extension'
+      : done
+        ? 'Applied through the extension'
+        : failed
+          ? 'Application stopped'
+          : handedOff
+            ? 'Finish the application in the extension'
+            : 'Application finished';
 
-  const headTone = done
-    ? 'border-success/30 bg-success/10 text-success'
-    : failed
-      ? 'border-danger/30 bg-danger/10 text-danger'
-      : handedOff
-        ? 'border-warning/30 bg-warning/10 text-warning'
-        : 'border-primary/30 bg-primary/10 text-primary';
+  const headTone =
+    stopping || handedOff
+      ? 'border-warning/30 bg-warning/10 text-warning'
+      : done
+        ? 'border-success/30 bg-success/10 text-success'
+        : failed
+          ? 'border-danger/30 bg-danger/10 text-danger'
+          : 'border-primary/30 bg-primary/10 text-primary';
 
-  const currentStepText = last
-    ? `${APPLY_STEP_TEXT[last.status]}${last.detail ? ` (${last.detail})` : ''}`
-    : '';
+  const currentStepText =
+    stopping && !busy
+      ? 'Stopped.'
+      : last
+        ? `${APPLY_STEP_TEXT[last.status]}${last.detail ? ` (${last.detail})` : ''}`
+        : '';
 
   return (
     <div className="border-t border-border bg-muted/30 px-5 py-4 sm:px-6">
@@ -155,6 +184,8 @@ export default function ApplyActivityView({
           >
             {busy ? (
               <Loader2 size={16} className="animate-spin" />
+            ) : stopping ? (
+              <Square size={15} />
             ) : done ? (
               <CheckCircle2 size={16} />
             ) : failed ? (
@@ -171,6 +202,18 @@ export default function ApplyActivityView({
             </p>
           </div>
           <div className="flex flex-shrink-0 items-center gap-1">
+            {busy && onStop && (
+              <button
+                type="button"
+                onClick={() => void handleStop()}
+                disabled={stopping}
+                title="Stop this application"
+                className="inline-flex items-center gap-1 rounded-md border border-danger/30 bg-danger/10 px-2 py-1 text-xs font-semibold text-danger transition-colors hover:bg-danger/20 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {stopping ? <Loader2 size={13} className="animate-spin" /> : <Square size={13} />}
+                {stopping ? 'Stopping…' : 'Stop'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
@@ -223,6 +266,8 @@ export default function ApplyActivityView({
             <div className="absolute inset-x-0 bottom-0 flex items-center gap-2 bg-gradient-to-t from-black/75 to-transparent px-3 py-2 text-xs text-white">
               {busy ? (
                 <Loader2 size={12} className="flex-shrink-0 animate-spin" />
+              ) : stopping ? (
+                <Square size={12} className="flex-shrink-0" />
               ) : failed ? (
                 <AlertCircle size={12} className="flex-shrink-0" />
               ) : (

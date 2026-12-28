@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   AlertCircle,
+  AlertTriangle,
   Building2,
   Check,
   CheckCircle2,
@@ -232,6 +233,9 @@ export default function AutoApplyPanel() {
     maxApplicationsInput.trim() === '' ? DEFAULT_MAX_APPLICATIONS : Number(maxApplicationsInput);
   const setMaxApplications = (value: number) => setMaxApplicationsInput(String(value));
   const [dailyLimitNotice, setDailyLimitNotice] = useState<DailyLimitNotice | null>(null);
+  // Warn once, before a run that won't auto-apply, that it will only find and list jobs.
+  const [autoOffWarn, setAutoOffWarn] = useState(false);
+  const autoOffAck = useRef(false);
   const handleMaxApplicationsChange = (value: string) => {
     if (Number(value) > DAILY_APPLICATION_LIMIT) {
       setMaxApplicationsInput(String(DAILY_APPLICATION_LIMIT));
@@ -346,6 +350,19 @@ export default function AutoApplyPanel() {
       }
       return !value;
     });
+  };
+
+  // Answer to the "auto-apply is off" warning. 'enable' turns auto-pilot on (when the plan and
+  // board allow it) so the next click applies; 'proceed' runs the find-only search now. Either way
+  // we don't warn again this session.
+  const confirmAutoOff = (action: 'enable' | 'proceed') => {
+    autoOffAck.current = true;
+    setAutoOffWarn(false);
+    if (action === 'enable') {
+      if (!autoPilot) toggleAutoPilot();
+    } else {
+      void handleApply();
+    }
   };
 
   const toggleAutoSubmit = () => {
@@ -521,6 +538,12 @@ export default function AutoApplyPanel() {
 
   const handleApply = async () => {
     if (!term.trim() || submitting || isRunning) return;
+    // Auto-apply is off (auto-pilot toggle off, a free plan, or a board that can't auto-apply):
+    // warn once that this run will only find and list jobs — it won't apply for the user.
+    if (!autoEnabled && !autoOffAck.current) {
+      setAutoOffWarn(true);
+      return;
+    }
     setError('');
     if (maxApplications > DAILY_APPLICATION_LIMIT) {
       setDailyLimitNotice({ kind: 'capped' });
@@ -879,6 +902,22 @@ export default function AutoApplyPanel() {
     setApplicationJob(null);
     setApplicationEvents([]);
     applyJobId.current = '';
+  };
+
+  // Abort an application that is in flight. Stops the auto-pilot queue, tells the extension to stop
+  // and reset to idle, and bumps the revision so the in-flight poll tick bails. Best-effort: the
+  // panel reflects the stop even if the extension is slow or gone.
+  const stopApplication = async () => {
+    stateRevision.current++;
+    setAutoPhase('idle');
+    setApplicationBusy(false);
+    setApplyingJobId('');
+    setApplicationNotice('Application stopped.');
+    try {
+      await clearApplicationState();
+    } catch {
+      // The extension may be reloading or gone; the UI already shows the stop.
+    }
   };
 
   // Auto-pilot step 1 -> 2: once collection finishes, match with the resume.
@@ -1393,6 +1432,7 @@ export default function AutoApplyPanel() {
           events={applicationEvents}
           busy={applicationBusy}
           onDismiss={dismissApplication}
+          onStop={stopApplication}
         />
       )}
 
@@ -1723,6 +1763,19 @@ export default function AutoApplyPanel() {
         jobCount={jobs.filter((job) => job.url && !job.application_status).length}
         onAnswer={confirmTailorConsent}
       />
+      <AutoOffDialog
+        open={autoOffWarn}
+        isPaid={isPaid}
+        platform={platform}
+        canEnable={isPaid && supportsAutoApply(platform)}
+        onEnable={() => confirmAutoOff('enable')}
+        onProceed={() => confirmAutoOff('proceed')}
+        onUpgrade={() => {
+          setAutoOffWarn(false);
+          setPaywallReason('auto-apply to jobs');
+        }}
+        onClose={() => setAutoOffWarn(false)}
+      />
     </section>
   );
 }
@@ -1833,6 +1886,73 @@ function TailorConsentDialog({
             >
               Yes, tailor once
             </button>
+          </div>
+        </DialogPanel>
+      </div>
+    </Dialog>
+  );
+}
+
+// Shown when the user starts a run while auto-apply is off, so they know it will only find and
+// list jobs. Adapts to the reason it is off: a board that can't auto-apply, a free plan, or the
+// auto-pilot toggle simply being off (which the user can turn on right here).
+function AutoOffDialog({
+  open,
+  isPaid,
+  platform,
+  canEnable,
+  onEnable,
+  onProceed,
+  onUpgrade,
+  onClose,
+}: {
+  open: boolean;
+  isPaid: boolean;
+  platform: JobPlatform;
+  canEnable: boolean;
+  onEnable: () => void;
+  onProceed: () => void;
+  onUpgrade: () => void;
+  onClose: () => void;
+}) {
+  const boardUnsupported = !supportsAutoApply(platform);
+  const body = boardUnsupported
+    ? `Auto-apply isn't supported on ${PLATFORM_LABELS[platform]} yet, so this run will only find and list jobs for you to review and apply to yourself. Switch to LinkedIn to apply automatically.`
+    : !isPaid
+      ? `Auto-apply is a paid feature, so this run will only find and list jobs — it won't apply for you. Upgrade to let auto-pilot score matches and apply automatically.`
+      : `Auto-pilot is off, so this run will only find and list jobs — it won't apply for you. Turn it on to automatically apply to jobs scoring ${LOW_MATCH_SCORE}% or higher.`;
+  return (
+    // Closing the dialog any other way keeps auto-apply off and does not start a run.
+    <Dialog open={open} onClose={onClose} className="fixed inset-0 z-50">
+      <div className="fixed inset-0 bg-black/50 backdrop-blur-sm" aria-hidden="true" />
+      <div className="fixed inset-0 flex items-center justify-center p-4">
+        <DialogPanel className="relative w-full max-w-sm rounded-2xl border border-border bg-card p-6 shadow-2xl">
+          <button
+            onClick={onClose}
+            className="absolute right-3 top-3 rounded-md p-1 text-muted-foreground"
+            aria-label="Close"
+          >
+            <X size={16} />
+          </button>
+          <AlertTriangle size={26} className="mb-4 text-warning" />
+          <DialogTitle className="text-lg font-semibold text-foreground">
+            Auto-apply is off
+          </DialogTitle>
+          <p className="mt-2 text-sm text-muted-foreground">{body}</p>
+          <div className="mt-5 flex gap-2">
+            <button onClick={onProceed} className="btn-ghost flex-1 justify-center py-2.5">
+              Just find jobs
+            </button>
+            {canEnable ? (
+              <button onClick={onEnable} className="btn-primary flex-1 justify-center py-2.5">
+                <Rocket size={14} />
+                Turn on auto-apply
+              </button>
+            ) : !isPaid ? (
+              <button onClick={onUpgrade} className="btn-primary flex-1 justify-center py-2.5">
+                Upgrade
+              </button>
+            ) : null}
           </div>
         </DialogPanel>
       </div>
