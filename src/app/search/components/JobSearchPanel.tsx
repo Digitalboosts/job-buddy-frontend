@@ -46,6 +46,7 @@ import {
 import { APPLIED_JOBS_UPDATED_EVENT, syncSubmittedJobs } from '@/lib/appliedJobsSync';
 import { buildApplicationProfile } from '@/lib/applicationProfile';
 import {
+  clearApplicationState,
   getExtensionState,
   isExtensionConfigured,
   pingExtension,
@@ -107,6 +108,8 @@ interface ActiveQuery {
 // The last search's results are kept in localStorage so reopening the page shows the list
 // instantly, without re-calling the search API every time. The user refreshes with "Find jobs".
 const SEARCH_CACHE_KEY = 'jobbuddy_search_cache';
+// Remembers whether the user left Auto-pilot (search → match → apply in one press) on.
+const AUTO_PILOT_KEY = 'jobbuddy_search_autopilot';
 
 interface SearchCache {
   data: JobSearchResponse;
@@ -168,6 +171,29 @@ export default function JobSearchPanel() {
   // apply (stateRevision bumps each time a new one starts).
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const stateRevision = useRef(0);
+  // Auto-apply-all: a client-side queue that applies to each matched, unapplied job in turn, so the
+  // user doesn't click Apply on every card. Kept in a ref so the apply-polling loop (a long-lived
+  // closure) always reads the live queue; applyNextRef points at the latest queue-advance function.
+  const autoApplyRef = useRef<{
+    running: boolean;
+    queue: SearchedJob[];
+    done: number;
+    total: number;
+  }>({
+    running: false,
+    queue: [],
+    done: 0,
+    total: 0,
+  });
+  const applyNextRef = useRef<() => void>(() => {});
+  const [autoApplyActive, setAutoApplyActive] = useState(false);
+  const [autoApplyProgress, setAutoApplyProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  // Auto-pilot: when on, one press of "Find jobs" runs the whole chain — search, match every result
+  // to the resume, then auto-apply to the matched jobs. Persisted so the choice sticks per browser.
+  const [autoPilot, setAutoPilot] = useState(false);
   // Resume tailoring: which job is in-flight, and the ready PDF link per job (so a slow request's
   // result stays openable even if the browser blocked the auto-opened tab).
   const [tailoringId, setTailoringId] = useState('');
@@ -194,6 +220,27 @@ export default function JobSearchPanel() {
     // wants just the city, so take the part before the first comma.
     if (firstLocation) setCity((current) => current || firstLocation.split(',')[0].trim());
   }, []);
+
+  // Restore the Auto-pilot preference after mount (localStorage is client-only).
+  useEffect(() => {
+    try {
+      setAutoPilot(window.localStorage.getItem(AUTO_PILOT_KEY) === '1');
+    } catch {
+      // Private mode / blocked storage — fall back to Auto-pilot off.
+    }
+  }, []);
+
+  const toggleAutoPilot = () => {
+    setAutoPilot((value) => {
+      const next = !value;
+      try {
+        window.localStorage.setItem(AUTO_PILOT_KEY, next ? '1' : '0');
+      } catch {
+        // Ignore storage failures; the toggle still works for this session.
+      }
+      return next;
+    });
+  };
 
   // Restore the last search from localStorage after mount (not during render, to avoid an SSR
   // hydration mismatch), so the list is on screen without re-calling the search API.
@@ -256,7 +303,7 @@ export default function JobSearchPanel() {
     setError(e instanceof Error ? e.message : `Could not ${reason}.`);
   };
 
-  const runSearch = async (query: ActiveQuery, page: number) => {
+  const runSearch = async (query: ActiveQuery, page: number): Promise<JobSearchResponse | null> => {
     setLoading(true);
     setError('');
     setNotice('');
@@ -275,11 +322,70 @@ export default function JobSearchPanel() {
       setTailoredUrls({});
       setTailoredResumeIds({});
       setPrevScores({});
+      return result;
     } catch (e) {
       showError(e, 'search jobs');
+      return null;
     } finally {
       setLoading(false);
     }
+  };
+
+  // Auto-pilot: one press runs the whole chain — search, score every result against the resume,
+  // then auto-apply to the matched jobs, best match first. Each step reports progress in the notice
+  // and hands its result straight to the next (no waiting on React state in between).
+  const runAutoPilot = async (query: ActiveQuery) => {
+    if (!isExtensionConfigured()) {
+      setError(
+        'Extension is not configured. Set NEXT_PUBLIC_LINKEDIN_EXTENSION_ID in .env and restart the dev server.'
+      );
+      return;
+    }
+
+    // 1) Search.
+    const result = await runSearch(query, 1);
+    if (!result) return; // search error already shown
+    if (result.jobs.length === 0) {
+      setNotice(
+        'Auto-pilot: no jobs found for this search. Try a different role, city or country.'
+      );
+      return;
+    }
+
+    // 2) Match every result against the active resume.
+    setMatching(true);
+    setNotice(`Auto-pilot: matching ${result.jobs.length} jobs to your resume…`);
+    let scoredJobs: SearchedJob[];
+    try {
+      const { jobs: matched } = await matchJobs(result.jobs as MatchableJob[], profileId);
+      const byId = new Map(matched.map((job) => [String(job.job_id), job.match ?? null]));
+      scoredJobs = result.jobs.map((job) => ({
+        ...job,
+        match: byId.has(job.job_id) ? byId.get(job.job_id)! : (job.match ?? null),
+      }));
+      setData((prev) => (prev ? { ...prev, jobs: scoredJobs } : prev));
+      setPrevScores({});
+    } catch (e) {
+      showError(e, 'match jobs with your resume');
+      return;
+    } finally {
+      setMatching(false);
+    }
+
+    // 3) Auto-apply to the matched, not-yet-applied jobs, best match first.
+    const candidates = scoredJobs
+      .filter((job) => job.url && job.match?.score != null && !appliedIds.has(job.job_id))
+      .sort((a, b) => (b.match?.score ?? 0) - (a.match?.score ?? 0));
+    if (candidates.length === 0) {
+      setNotice(
+        'Auto-pilot: searched and matched, but no job scored high enough with a link to apply to.'
+      );
+      return;
+    }
+    setNotice(
+      `Auto-pilot: applying to ${candidates.length} matched job${candidates.length > 1 ? 's' : ''}…`
+    );
+    await launchAutoApply(candidates);
   };
 
   const handleSubmit = (event?: React.FormEvent) => {
@@ -289,8 +395,10 @@ export default function JobSearchPanel() {
       setError('Enter a job title or role to search.');
       return;
     }
-    if (loading) return;
-    void runSearch({ role: trimmed, city: city.trim(), country }, 1);
+    if (loading || matching || autoApplyActive) return;
+    const query = { role: trimmed, city: city.trim(), country };
+    if (autoPilot) void runAutoPilot(query);
+    else void runSearch(query, 1);
   };
 
   const goToPage = (page: number) => {
@@ -449,11 +557,24 @@ export default function JobSearchPanel() {
           stopApplyPolling();
           setApplicationBusy(false);
           setApplyingId('');
-          if (status === 'submitted') setNotice('Application submitted through the extension.');
-          else if (status === 'manual')
+          const auto = autoApplyRef.current;
+          if (auto.running) {
+            // Auto-apply run: count this job as processed and move on to the next. Per-job notices
+            // stay quiet so the run shows one combined summary at the end (errors don't stop it —
+            // only a hit plan limit, handled in beginApply, does).
+            auto.done += 1;
+            setApplicationJob(null);
+            setApplicationEvents([]);
+            setApplicationStatus('');
+            setAutoApplyProgress({ done: auto.done, total: auto.total });
+            setTimeout(() => applyNextRef.current(), 1200);
+          } else if (status === 'submitted') {
+            setNotice('Application submitted through the extension.');
+          } else if (status === 'manual') {
             setNotice('The form is open in the extension — finish the last steps there.');
-          else if (status === 'error')
+          } else if (status === 'error') {
             setError(state.applicationState?.error || 'The apply bot could not finish this job.');
+          }
         }
       } catch {
         // Extension reloads drop a poll; keep trying until the revision changes.
@@ -463,22 +584,17 @@ export default function JobSearchPanel() {
 
   useEffect(() => () => stopApplyPolling(), []);
 
-  // Apply flow (same as the dashboard): the job must be matched first, then the extension opens
-  // the posting and fills the form from the resume. No match score means no Apply yet.
-  const handleApply = async (job: SearchedJob) => {
-    if (!job.url || applyingId || applicationBusy || appliedIds.has(job.job_id)) return;
-    if (job.match?.score == null) {
-      setError('Match this job with your resume first, then apply.');
-      return;
-    }
-    setError('');
-    setNotice('');
+  // Core apply: hand one job to the extension and start watching it. The caller guarantees no other
+  // application is in flight (both the single-apply button and the auto-apply queue gate on that).
+  // Returns true when the apply actually started.
+  const beginApply = async (job: SearchedJob): Promise<boolean> => {
+    if (!job.url || job.match?.score == null || appliedIds.has(job.job_id)) return false;
 
     if (!isExtensionConfigured()) {
       setError(
         'Extension is not configured. Set NEXT_PUBLIC_LINKEDIN_EXTENSION_ID in .env and restart the dev server.'
       );
-      return;
+      return false;
     }
 
     setApplyingId(job.job_id);
@@ -494,7 +610,7 @@ export default function JobSearchPanel() {
         setError(limitReachedMessage(plan.usage));
         setPaywallReason('apply to jobs');
         setApplyingId('');
-        return;
+        return false;
       }
       stateRevision.current++;
       await startJobApplication(
@@ -511,12 +627,137 @@ export default function JobSearchPanel() {
       setApplicationStatus('opening');
       setApplicationJob({ title: job.title, company: job.company, url: job.url });
       setApplicationEvents([{ status: 'opening', at: Date.now() }]);
-      setNotice('');
       startApplyPolling();
+      return true;
     } catch (e) {
       showError(e, 'apply to jobs');
       setApplyingId('');
+      return false;
     }
+  };
+
+  // Apply flow (same as the dashboard): the job must be matched first, then the extension opens
+  // the posting and fills the form from the resume. No match score means no Apply yet.
+  const handleApply = async (job: SearchedJob) => {
+    if (applyingId || applicationBusy || autoApplyRef.current.running || appliedIds.has(job.job_id))
+      return;
+    if (job.match?.score == null) {
+      setError('Match this job with your resume first, then apply.');
+      return;
+    }
+    setError('');
+    setNotice('');
+    await beginApply(job);
+  };
+
+  // The matched, not-yet-applied jobs on screen, best match first — the pool Auto-apply works
+  // through. Applying needs a match score (the form fills against a scored resume) and a URL.
+  const autoApplyCandidates = useMemo(
+    () =>
+      (data?.jobs ?? [])
+        .filter((job) => job.url && job.match?.score != null && !appliedIds.has(job.job_id))
+        .sort((a, b) => (b.match?.score ?? 0) - (a.match?.score ?? 0)),
+    [data, appliedIds]
+  );
+
+  const finishAutoApply = (stoppedEarly = false) => {
+    const { done, total } = autoApplyRef.current;
+    autoApplyRef.current = { running: false, queue: [], done: 0, total: 0 };
+    setAutoApplyActive(false);
+    setAutoApplyProgress(null);
+    if (!stoppedEarly && total > 0) {
+      setNotice(`Auto-apply finished — processed ${done} of ${total} job${total > 1 ? 's' : ''}.`);
+    }
+  };
+
+  // Abort an application that is in flight. Tears down our watch (bumping the revision so the
+  // in-flight poll bails and can't advance the auto-apply queue), tells the extension to stop and
+  // reset to idle, and ends any auto-apply run. Best-effort: the panel reflects the stop even if the
+  // extension is slow or gone.
+  const stopApplication = async () => {
+    stateRevision.current++;
+    stopApplyPolling();
+    setApplicationBusy(false);
+    setApplyingId('');
+    if (autoApplyRef.current.running) finishAutoApply(true);
+    setNotice('Application stopped.');
+    try {
+      await clearApplicationState();
+    } catch {
+      // The extension may be reloading or gone; the UI already shows the stop.
+    }
+  };
+
+  // Apply to the next job in the queue; when it's empty, wrap up. The apply-polling loop calls this
+  // (via applyNextRef) each time a job reaches a terminal state, so the batch runs hands-free.
+  const applyNextInQueue = async () => {
+    const run = autoApplyRef.current;
+    if (!run.running) return;
+    let job: SearchedJob | undefined;
+    while (run.queue.length > 0) {
+      const candidate = run.queue.shift()!;
+      // Skip any that got applied (e.g. in another tab) since the queue was built.
+      if (candidate.url && candidate.match?.score != null && !appliedIds.has(candidate.job_id)) {
+        job = candidate;
+        break;
+      }
+    }
+    if (!job) {
+      finishAutoApply();
+      return;
+    }
+    const started = await beginApply(job);
+    // Could not start (plan limit hit, or extension gone) — stop the run; the reason is already shown.
+    if (!started) finishAutoApply(true);
+  };
+
+  // Keep applyNextRef pointing at the latest closure so the polling loop always advances the queue
+  // using current state (applied set, tailored resumes).
+  useEffect(() => {
+    applyNextRef.current = applyNextInQueue;
+  });
+
+  // Kick off a hands-free apply run over an explicit list of matched jobs. Shared by the manual
+  // "Auto-apply all" button and the Auto-pilot pipeline. Returns false if it couldn't start.
+  const launchAutoApply = async (jobsToApply: SearchedJob[]): Promise<boolean> => {
+    if (jobsToApply.length === 0) return false;
+    if (!isExtensionConfigured()) {
+      setError(
+        'Extension is not configured. Set NEXT_PUBLIC_LINKEDIN_EXTENSION_ID in .env and restart the dev server.'
+      );
+      return false;
+    }
+    autoApplyRef.current = {
+      running: true,
+      queue: [...jobsToApply],
+      done: 0,
+      total: jobsToApply.length,
+    };
+    setAutoApplyActive(true);
+    setAutoApplyProgress({ done: 0, total: jobsToApply.length });
+    await applyNextInQueue();
+    return true;
+  };
+
+  // Start applying to every matched, unapplied job on screen, one after another.
+  const startAutoApplyAll = async () => {
+    if (applyingId || applicationBusy || autoApplyRef.current.running || loading || matching)
+      return;
+    if (autoApplyCandidates.length === 0) {
+      setError('Match these jobs with your resume first, then auto-apply.');
+      return;
+    }
+    setError('');
+    setNotice(
+      `Auto-apply started — ${autoApplyCandidates.length} job${autoApplyCandidates.length > 1 ? 's' : ''} queued.`
+    );
+    await launchAutoApply(autoApplyCandidates);
+  };
+
+  const stopAutoApplyAll = () => {
+    if (!autoApplyRef.current.running) return;
+    finishAutoApply(true);
+    setNotice('Auto-apply stopped.');
   };
 
   const handleTailor = async (job: SearchedJob) => {
@@ -559,7 +800,19 @@ export default function JobSearchPanel() {
     }
   };
 
-  const canSearch = role.trim().length > 0 && !loading;
+  const canSearch = role.trim().length > 0 && !loading && !matching && !autoApplyActive;
+  // Any pipeline phase in flight — used to lock the search inputs until it's done.
+  const pipelineBusy = loading || matching || autoApplyActive;
+  // The submit button's label reflects which phase Auto-pilot is in.
+  const findLabel = !autoPilot
+    ? 'Find jobs'
+    : autoApplyActive
+      ? 'Applying…'
+      : matching
+        ? 'Matching…'
+        : loading
+          ? 'Searching…'
+          : 'Find & apply';
   const scoredCount = data ? data.jobs.filter((job) => job.match?.score != null).length : 0;
   const restoredAgo = restoredAt != null ? formatPosted(new Date(restoredAt).toISOString()) : null;
 
@@ -595,7 +848,7 @@ export default function JobSearchPanel() {
                 defaults={titleDefaults}
                 placeholder="Job title, e.g. Python Developer"
                 inputClassName="input-base h-11 w-full pl-9 text-sm"
-                disabled={loading}
+                disabled={pipelineBusy}
               />
             </div>
             <div className="relative">
@@ -613,7 +866,7 @@ export default function JobSearchPanel() {
                 onChange={(event) => setCity(event.target.value)}
                 placeholder="City (optional), e.g. Bengaluru"
                 className="input-base h-11 w-full pl-9 text-sm"
-                disabled={loading}
+                disabled={pipelineBusy}
               />
             </div>
             <div className="relative">
@@ -628,7 +881,7 @@ export default function JobSearchPanel() {
                 id="search-country"
                 value={country}
                 onChange={(event) => setCountry(event.target.value)}
-                disabled={loading}
+                disabled={pipelineBusy}
                 className="input-base h-11 w-full cursor-pointer pl-9 text-sm"
               >
                 {COUNTRY_OPTIONS.map((option) => (
@@ -643,10 +896,49 @@ export default function JobSearchPanel() {
               disabled={!canSearch}
               className="btn-primary glow-primary h-11 justify-center px-6 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {loading ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />}
-              Find jobs
+              {pipelineBusy ? (
+                <Loader2 size={16} className="animate-spin" />
+              ) : autoPilot ? (
+                <Send size={16} />
+              ) : (
+                <Search size={16} />
+              )}
+              {findLabel}
             </button>
           </form>
+
+          {/* Auto-pilot: one press runs search → match → apply with no further clicks. */}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2">
+            <div className="flex items-center gap-2">
+              <Sparkles size={14} className="flex-shrink-0 text-primary" />
+              <div>
+                <p className="text-xs font-semibold text-foreground">Auto-pilot</p>
+                <p className="text-2xs text-muted-foreground">
+                  One press finds jobs, matches them to your resume, then applies to the matches.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoPilot}
+              onClick={toggleAutoPilot}
+              disabled={pipelineBusy}
+              title={autoPilot ? 'Auto-pilot is on' : 'Turn Auto-pilot on'}
+              className="flex flex-shrink-0 items-center gap-2 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span className="text-2xs font-semibold text-muted-foreground">
+                {autoPilot ? 'On' : 'Off'}
+              </span>
+              <span
+                className={`relative h-5 w-9 rounded-full transition-colors ${autoPilot ? 'bg-primary' : 'bg-muted-foreground/30'}`}
+              >
+                <span
+                  className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${autoPilot ? 'left-4' : 'left-0.5'}`}
+                />
+              </span>
+            </button>
+          </div>
 
           {/* Page size + result meta */}
           <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-2xs text-muted-foreground">
@@ -655,7 +947,7 @@ export default function JobSearchPanel() {
               <select
                 value={pageSize}
                 onChange={(event) => setPageSize(Number(event.target.value))}
-                disabled={loading}
+                disabled={pipelineBusy}
                 className="h-6 cursor-pointer rounded-full border border-border bg-background px-2 text-xs font-medium text-foreground focus:ring-2 focus:ring-primary/40"
               >
                 {PAGE_SIZE_OPTIONS.map((size) => (
@@ -713,6 +1005,7 @@ export default function JobSearchPanel() {
           events={applicationEvents}
           busy={applicationBusy}
           onDismiss={dismissApplication}
+          onStop={stopApplication}
         />
       )}
 
@@ -725,16 +1018,54 @@ export default function JobSearchPanel() {
             <h3 className="text-sm font-semibold text-foreground">
               Page {data.page} of {data.total_pages}
             </h3>
-            <button
-              type="button"
-              onClick={() => void handleMatch()}
-              disabled={matching || loading}
-              className={`${scoredCount ? 'btn-ghost' : 'btn-primary glow-primary'} ml-auto px-3 py-1.5 text-xs disabled:opacity-50`}
-              title="Score these jobs against your active resume"
-            >
-              {matching ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-              {scoredCount ? 'Re-match' : 'Match with resume'}
-            </button>
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleMatch()}
+                disabled={matching || loading || autoApplyActive}
+                className={`${scoredCount ? 'btn-ghost' : 'btn-primary glow-primary'} px-3 py-1.5 text-xs disabled:opacity-50`}
+                title="Score these jobs against your active resume"
+              >
+                {matching ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                {scoredCount ? 'Re-match' : 'Match with resume'}
+              </button>
+              {autoApplyActive ? (
+                <button
+                  type="button"
+                  onClick={stopAutoApplyAll}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-danger/30 bg-danger/10 px-3 py-1.5 text-xs font-semibold text-danger transition-colors hover:bg-danger/20"
+                  title="Stop the auto-apply run after the current job"
+                >
+                  <Loader2 size={13} className="animate-spin" />
+                  Stop
+                  {autoApplyProgress
+                    ? ` · ${autoApplyProgress.done}/${autoApplyProgress.total}`
+                    : ''}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void startAutoApplyAll()}
+                  disabled={
+                    matching ||
+                    loading ||
+                    Boolean(applyingId) ||
+                    applicationBusy ||
+                    autoApplyCandidates.length === 0
+                  }
+                  className="btn-primary glow-primary px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+                  title={
+                    autoApplyCandidates.length === 0
+                      ? 'Match jobs with your resume first, then auto-apply'
+                      : 'Apply to every matched job automatically, one after another'
+                  }
+                >
+                  <Send size={13} />
+                  Auto-apply all
+                  {autoApplyCandidates.length ? ` (${autoApplyCandidates.length})` : ''}
+                </button>
+              )}
+            </div>
           </div>
 
           <ul className="space-y-2 border-t border-border bg-muted/30 p-3 sm:p-4">
@@ -744,11 +1075,11 @@ export default function JobSearchPanel() {
                 job={job}
                 applied={appliedIds.has(job.job_id)}
                 applying={applyingId === job.job_id}
-                applyDisabled={Boolean(applyingId) || applicationBusy || loading}
+                applyDisabled={Boolean(applyingId) || applicationBusy || loading || autoApplyActive}
                 applyStatus={applyingId === job.job_id ? applicationStatus : ''}
                 onApply={() => void handleApply(job)}
                 tailoring={tailoringId === job.job_id}
-                tailorDisabled={Boolean(tailoringId) || loading}
+                tailorDisabled={Boolean(tailoringId) || loading || autoApplyActive}
                 tailorLimitReached={tailorReached}
                 tailorRemaining={
                   'usage' in subscription ? subscription.usage.remaining?.tailor_resumes : undefined
@@ -775,7 +1106,7 @@ export default function JobSearchPanel() {
           <Pagination
             page={data.page}
             totalPages={data.total_pages}
-            disabled={loading}
+            disabled={loading || autoApplyActive}
             onGoTo={goToPage}
           />
         </div>
