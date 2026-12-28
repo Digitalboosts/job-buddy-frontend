@@ -23,9 +23,19 @@ import {
 import { useTopLoading } from '@/components/ui/TopLoadingBar';
 import { AppliedJobsTableSkeleton } from '@/components/ui/PageSkeletons';
 import { APPLIED_JOBS_UPDATED_EVENT } from '@/lib/appliedJobsSync';
+import { PLATFORM_LABELS, platformFromUrl, type JobPlatform } from '@/lib/extensionBridge';
 
 type SortKey = 'appliedAt' | 'company';
 type SortDir = 'asc' | 'desc';
+
+// Which job board this application came from: the saved platform if present, else inferred from the
+// posting URL (older records that predate the platform field still get a sensible label).
+function jobPlatform(job: AppliedJobRecord): JobPlatform {
+  const saved = job.platform;
+  return typeof saved === 'string' && saved in PLATFORM_LABELS
+    ? (saved as JobPlatform)
+    : platformFromUrl(job.url);
+}
 
 function SortIcon({ col, sortKey, sortDir }: { col: SortKey; sortKey: SortKey; sortDir: SortDir }) {
   if (col !== sortKey)
@@ -209,102 +219,109 @@ export default function AppliedJobsTable() {
                     Applied <SortIcon col="appliedAt" sortKey={sortKey} sortDir={sortDir} />
                   </button>
                 </th>
-                <th className="table-header-cell">LinkedIn</th>
+                <th className="table-header-cell">Platform</th>
               </tr>
             </thead>
             <tbody>
-              {visibleJobs.map((job) => (
-                <tr key={job.job_id} className="border-b border-border row-hover">
-                  <td className="table-cell font-medium text-foreground max-w-[240px]">
-                    <span className="block truncate" title={job.title}>
-                      {job.title || job.job_id}
-                    </span>
-                  </td>
-                  <td className="table-cell text-muted-foreground">{job.company || '—'}</td>
-                  <td className="table-cell text-muted-foreground max-w-[160px]">
-                    <span className="block truncate text-xs" title={job.location}>
-                      {job.location || '—'}
-                    </span>
-                  </td>
-                  <td className="table-cell">
-                    {job.applied_status === false ? (
-                      <span className="badge-base border bg-warning/10 text-warning border-warning/25 text-2xs">
-                        Not applied
+              {visibleJobs.map((job) => {
+                const platformLabel = PLATFORM_LABELS[jobPlatform(job)];
+                return (
+                  <tr key={job.job_id} className="border-b border-border row-hover">
+                    <td className="table-cell font-medium text-foreground max-w-[240px]">
+                      <span className="block truncate" title={job.title}>
+                        {job.title || job.job_id}
                       </span>
-                    ) : (
-                      <span className="badge-base border bg-success/10 text-success border-success/25 text-2xs">
-                        Applied
+                    </td>
+                    <td className="table-cell text-muted-foreground">{job.company || '—'}</td>
+                    <td className="table-cell text-muted-foreground max-w-[160px]">
+                      <span className="block truncate text-xs" title={job.location}>
+                        {job.location || '—'}
                       </span>
-                    )}
-                  </td>
-                  <td className="table-cell">
-                    {editingId === job.job_id ? (
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="date"
-                          className="input-base text-xs w-[140px]"
-                          value={editValue}
-                          onChange={(e) => setEditValue(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') commitEdit(job);
-                            if (e.key === 'Escape') cancelEdit();
-                          }}
-                          aria-label="Applied date"
-                          autoFocus
-                        />
-                        <button
-                          onClick={() => commitEdit(job)}
-                          disabled={savingId === job.job_id}
-                          className="text-success p-0.5"
-                          title="Save date"
-                        >
-                          {savingId === job.job_id ? (
-                            <Loader2 size={13} className="animate-spin" />
-                          ) : (
-                            <Check size={13} />
-                          )}
-                        </button>
-                        <button
-                          onClick={cancelEdit}
-                          className="text-muted-foreground hover:text-foreground p-0.5"
-                          title="Cancel"
-                        >
-                          <X size={13} />
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-1.5 group/edit">
-                        <span className="text-xs text-muted-foreground">
-                          {formatDate(appliedAt(job))}
+                    </td>
+                    <td className="table-cell">
+                      {job.applied_status === false ? (
+                        <span className="badge-base border bg-warning/10 text-warning border-warning/25 text-2xs">
+                          Not applied
                         </span>
-                        <button
-                          onClick={() => startEdit(job)}
-                          className="opacity-0 group-hover/edit:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-foreground"
-                          title="Edit date applied"
+                      ) : (
+                        <span className="badge-base border bg-success/10 text-success border-success/25 text-2xs">
+                          Applied
+                        </span>
+                      )}
+                    </td>
+                    <td className="table-cell">
+                      {editingId === job.job_id ? (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="date"
+                            className="input-base text-xs w-[140px]"
+                            value={editValue}
+                            onChange={(e) => setEditValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') commitEdit(job);
+                              if (e.key === 'Escape') cancelEdit();
+                            }}
+                            aria-label="Applied date"
+                            autoFocus
+                          />
+                          <button
+                            onClick={() => commitEdit(job)}
+                            disabled={savingId === job.job_id}
+                            className="text-success p-0.5"
+                            title="Save date"
+                          >
+                            {savingId === job.job_id ? (
+                              <Loader2 size={13} className="animate-spin" />
+                            ) : (
+                              <Check size={13} />
+                            )}
+                          </button>
+                          <button
+                            onClick={cancelEdit}
+                            className="text-muted-foreground hover:text-foreground p-0.5"
+                            title="Cancel"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5 group/edit">
+                          <span className="text-xs text-muted-foreground">
+                            {formatDate(appliedAt(job))}
+                          </span>
+                          <button
+                            onClick={() => startEdit(job)}
+                            className="opacity-0 group-hover/edit:opacity-100 focus:opacity-100 transition-opacity text-muted-foreground hover:text-foreground"
+                            title="Edit date applied"
+                          >
+                            <Pencil size={11} />
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                    <td className="table-cell">
+                      {job.url ? (
+                        <a
+                          href={job.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
+                          title={`View on ${platformLabel}`}
                         >
-                          <Pencil size={11} />
-                        </button>
-                      </div>
-                    )}
-                  </td>
-                  <td className="table-cell">
-                    {job.url ? (
-                      <a
-                        href={job.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-info transition-colors"
-                        title="View on LinkedIn"
-                      >
-                        <ExternalLink size={12} />
-                        <span>LI</span>
-                      </a>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">—</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+                          <span className="badge-base border border-border bg-muted text-foreground text-2xs font-medium">
+                            {platformLabel}
+                          </span>
+                          <ExternalLink size={12} />
+                        </a>
+                      ) : (
+                        <span className="badge-base border border-border bg-muted text-foreground text-2xs font-medium">
+                          {platformLabel}
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

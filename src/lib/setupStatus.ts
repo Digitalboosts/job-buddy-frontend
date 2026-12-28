@@ -42,7 +42,9 @@ export async function firstIncompleteSetupStep(): Promise<SetupStep | null> {
   const prefsMap = parsePreferencesMap(details?.application_answers);
   if (!Object.values(prefsMap).some(hasRequiredPreferences)) return 'preferences';
   if (missingRequiredQuestions(details?.application_answers).length) return 'questions';
-  if (!extension || !details?.linkedin_profile_url) return 'extension';
+  // Either job platform counts: the extension plus a connected LinkedIn or Indeed.
+  if (!extension || !(details?.linkedin_profile_url || details?.indeed_profile_url))
+    return 'extension';
   markSetupComplete();
   return null;
 }

@@ -3,10 +3,11 @@
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
 import Image from 'next/image';
 import { ArrowLeft, ArrowRight, Check, ExternalLink, Loader2, Puzzle } from 'lucide-react';
-import LinkedInConnect from '@/components/LinkedInConnect';
+import ExtensionProfileConnect from '@/components/ExtensionProfileConnect';
 import { getProfileDetails } from '@/lib/api';
 import { pingExtension } from '@/lib/extensionBridge';
 import { markSetupComplete } from '@/lib/setupStatus';
+import { getPlatform } from '@/lib/platforms';
 import { EXTENSION_STORE_URL } from '@/lib/extensionConfig';
 import styles from './ExtensionStep.module.css';
 
@@ -35,6 +36,7 @@ export default function ExtensionStep({ onBack, onContinue }: ExtensionStepProps
   // True when the extension was just added from this page's Web Store flow.
   const [justAdded, setJustAdded] = useState(false);
   const [linkedinUrl, setLinkedinUrl] = useState('');
+  const [indeedUrl, setIndeedUrl] = useState('');
   const waitingRef = useRef(false);
   const checkNow = useRef<(() => void) | null>(null);
 
@@ -42,7 +44,9 @@ export default function ExtensionStep({ onBack, onContinue }: ExtensionStepProps
     let active = true;
     getProfileDetails()
       .then((details) => {
-        if (active) setLinkedinUrl((current) => current || details.linkedin_profile_url || '');
+        if (!active) return;
+        setLinkedinUrl((current) => current || details.linkedin_profile_url || '');
+        setIndeedUrl((current) => current || details.indeed_profile_url || '');
       })
       .catch(() => {
         // Nothing saved yet.
@@ -102,7 +106,10 @@ export default function ExtensionStep({ onBack, onContinue }: ExtensionStepProps
     };
   }, []);
 
-  const setupDone = connected && Boolean(linkedinUrl);
+  // Either job platform counts: the user can finish once the extension is connected and at least
+  // one of LinkedIn or Indeed is linked.
+  const anyPlatform = Boolean(linkedinUrl || indeedUrl);
+  const setupDone = connected && anyPlatform;
 
   function startInstall(event: MouseEvent<HTMLAnchorElement>) {
     const target = new URL(window.location.href);
@@ -176,6 +183,7 @@ export default function ExtensionStep({ onBack, onContinue }: ExtensionStepProps
               'Preferences saved',
               'Chrome connected',
               ...(linkedinUrl ? ['LinkedIn connected'] : []),
+              ...(indeedUrl ? ['Indeed connected'] : []),
             ].map((label) => (
               <span key={label}>
                 <Check size={13} aria-hidden="true" />
@@ -184,7 +192,16 @@ export default function ExtensionStep({ onBack, onContinue }: ExtensionStepProps
             ))}
           </div>
           <div className={styles.linkedin}>
-            <LinkedInConnect value={linkedinUrl} onConnected={setLinkedinUrl} />
+            <ExtensionProfileConnect
+              platform={getPlatform('linkedin')}
+              value={linkedinUrl}
+              onConnected={setLinkedinUrl}
+            />
+            <ExtensionProfileConnect
+              platform={getPlatform('indeed')}
+              value={indeedUrl}
+              onConnected={setIndeedUrl}
+            />
           </div>
           <div className={styles.nextHint}>
             <Puzzle size={15} aria-hidden="true" />
@@ -199,7 +216,7 @@ export default function ExtensionStep({ onBack, onContinue }: ExtensionStepProps
             </span>
             <div>
               <h2 id="extension-heading">One last step. Connect Chrome.</h2>
-              <p>Bring LinkedIn jobs straight into your JobBuddy dashboard.</p>
+              <p>Bring LinkedIn and Indeed jobs straight into your JobBuddy dashboard.</p>
             </div>
           </div>
           <div className={styles.setup}>
@@ -217,7 +234,7 @@ export default function ExtensionStep({ onBack, onContinue }: ExtensionStepProps
                 />
                 <div>
                   <strong>JobBuddy</strong>
-                  <span>LinkedIn job collector</span>
+                  <span>LinkedIn &amp; Indeed job collector</span>
                 </div>
               </div>
               <a
@@ -274,7 +291,8 @@ export default function ExtensionStep({ onBack, onContinue }: ExtensionStepProps
             </div>
           </div>
           <div className={styles.linkedin}>
-            <LinkedInConnect
+            <ExtensionProfileConnect
+              platform={getPlatform('linkedin')}
               value={linkedinUrl}
               onConnected={setLinkedinUrl}
               disabledReason={
@@ -283,10 +301,20 @@ export default function ExtensionStep({ onBack, onContinue }: ExtensionStepProps
                   : 'Add the JobBuddy extension above first. LinkedIn connects through it.'
               }
             />
+            <ExtensionProfileConnect
+              platform={getPlatform('indeed')}
+              value={indeedUrl}
+              onConnected={setIndeedUrl}
+              disabledReason={
+                indeedUrl
+                  ? undefined
+                  : 'Add the JobBuddy extension above first. Indeed connects through it.'
+              }
+            />
           </div>
           <p className={styles.desktopNote}>
-            Use desktop Chrome. JobBuddy needs the extension and a connected LinkedIn to apply for
-            you.
+            Use desktop Chrome. JobBuddy needs the extension and a connected LinkedIn or Indeed to
+            apply for you.
           </p>
         </>
       )}
@@ -305,8 +333,8 @@ export default function ExtensionStep({ onBack, onContinue }: ExtensionStepProps
         >
           {!connected
             ? 'Add the extension to continue'
-            : !linkedinUrl
-              ? 'Connect LinkedIn to continue'
+            : !anyPlatform
+              ? 'Connect LinkedIn or Indeed to continue'
               : 'Go to Dashboard'}{' '}
           <ArrowRight size={15} aria-hidden="true" />
         </button>
