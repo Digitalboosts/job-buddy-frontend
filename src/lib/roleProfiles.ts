@@ -3,28 +3,30 @@
 import { useEffect, useState } from 'react';
 import { useSavedResume } from '@/components/AppLayout';
 import {
+  getProfileDetails,
   getResumeProfile,
   getToken,
   listResumeProfiles,
+  saveProfileDetails,
   type ResumeProfile,
   type ResumeProfileSummary,
   type ResumeProfilesResponse,
   type SavedResume,
 } from '@/lib/api';
 import {
-  clearSearchPreferences,
   hasRequiredPreferences,
-  loadSearchPreferences,
-  saveSearchPreferences,
+  parsePreferencesMap,
+  PREF_ANSWER_KEY,
+  type ProfilePreferencesMap,
   type SearchPreferences,
 } from '@/lib/searchPreferences';
 
 // Resume profiles come from the backend: one per role, and the default one is the main resume.
-// Which profile is active, and each profile's job preferences, are kept in this browser; the
-// active profile's preferences are the ones the dashboard search reads.
+// Each profile's job preferences live on the backend profile too (one namespaced answer key holds
+// a { "<profileId>": preferences } map); only *which* profile is active is kept in this browser.
+// The active profile's preferences are the ones the dashboard search reads.
 
 const ACTIVE_KEY = 'jobbuddy_active_resume_profile';
-const PREFERENCES_KEY = 'jobbuddy_profile_preferences';
 const CHANGE_EVENT = 'jobbuddy:resume-profiles';
 
 let cache: { token: string | null; data: ResumeProfilesResponse } | null = null;
@@ -42,6 +44,49 @@ export async function refreshResumeProfiles() {
   cache = { token: getToken(), data };
   notify();
   return data;
+}
+
+// Every profile's preferences, read once from the backend profile and kept in memory (keyed by the
+// login token, like the resume-profile cache). Writes update this and re-save the whole blob.
+let prefsCache: { token: string | null; map: ProfilePreferencesMap } | null = null;
+let prefsHydrating: Promise<void> | null = null;
+// Preferences saved without a known profile id land here (rare: before the default profile loads).
+const DEFAULT_PREF_KEY = 'default';
+
+function cachedPrefsMap(): ProfilePreferencesMap | null {
+  return prefsCache && prefsCache.token === getToken() ? prefsCache.map : null;
+}
+
+/** Loads every profile's preferences from the backend into memory, once per login. */
+export async function hydratePreferences(force = false): Promise<void> {
+  if (!force && cachedPrefsMap()) return;
+  if (prefsHydrating) return prefsHydrating;
+  prefsHydrating = (async () => {
+    try {
+      const details = await getProfileDetails();
+      prefsCache = { token: getToken(), map: parsePreferencesMap(details.application_answers) };
+    } catch (error) {
+      // No profile saved yet means no preferences yet — an empty map, not a failure. Any other
+      // error leaves the cache empty; a later save re-reads the server copy before writing.
+      if (error instanceof Error && /not found/i.test(error.message)) {
+        prefsCache = { token: getToken(), map: {} };
+      } else {
+        prefsCache = null;
+      }
+    } finally {
+      prefsHydrating = null;
+      notify();
+    }
+  })();
+  return prefsHydrating;
+}
+
+// Persists the whole preferences map under the one namespaced answer key (merges on the backend,
+// so it never disturbs the real application answers saved alongside it).
+async function persistPreferences(map: ProfilePreferencesMap) {
+  await saveProfileDetails({
+    questions: [{ question: PREF_ANSWER_KEY, answer: JSON.stringify(map) }],
+  });
 }
 
 function readJson<T>(key: string, fallback: T): T {
@@ -62,10 +107,6 @@ function writeJson(key: string, value: unknown) {
   }
 }
 
-function preferencesMap() {
-  return readJson<Record<string, SearchPreferences>>(PREFERENCES_KEY, {});
-}
-
 /** The selected profile, or the default one when nothing valid is selected. */
 export function activeProfileIdOf(data: ResumeProfilesResponse | null): number | null {
   if (!data) return null;
@@ -75,38 +116,54 @@ export function activeProfileIdOf(data: ResumeProfilesResponse | null): number |
     : data.default_profile_id;
 }
 
-/** Switches profiles, swapping in that profile's job preferences for the dashboard search. */
+/** Switches profiles. Each profile's preferences are keyed by id on the backend, so there is
+ *  nothing to copy — the dashboard just reads the newly active profile's preferences. */
 export function setActiveProfileId(id: number) {
-  const current = activeProfileIdOf(cachedProfiles());
-  if (current === id) return;
-  const map = preferencesMap();
-  if (current) {
-    const preferences = loadSearchPreferences();
-    if (preferences) map[current] = preferences;
-  }
-  writeJson(PREFERENCES_KEY, map);
-  if (map[id]) saveSearchPreferences(map[id]);
-  else clearSearchPreferences();
+  if (activeProfileIdOf(cachedProfiles()) === id) return;
   writeJson(ACTIVE_KEY, id);
   notify();
 }
 
-export function saveProfilePreferences(id: number, preferences: SearchPreferences) {
-  writeJson(PREFERENCES_KEY, { ...preferencesMap(), [id]: preferences });
-  if (activeProfileIdOf(cachedProfiles()) === id) saveSearchPreferences(preferences);
-  notify();
-}
-
+/** The preferences saved for a profile (null when none saved yet). Reads the in-memory cache. */
 export function profilePreferences(id: number): SearchPreferences | null {
-  if (activeProfileIdOf(cachedProfiles()) === id) return loadSearchPreferences();
-  return preferencesMap()[id] ?? null;
+  return cachedPrefsMap()?.[String(id)] ?? null;
 }
 
-/** Drops what this browser keeps for a deleted profile. */
-export function forgetProfile(id: number) {
-  const map = preferencesMap();
-  delete map[id];
-  writeJson(PREFERENCES_KEY, map);
+/** The active profile's preferences — what the dashboard search reads. */
+export function activePreferences(): SearchPreferences | null {
+  const map = cachedPrefsMap();
+  if (!map) return null;
+  const activeId = activeProfileIdOf(cachedProfiles());
+  return (activeId != null ? map[String(activeId)] : undefined) ?? map[DEFAULT_PREF_KEY] ?? null;
+}
+
+/** Saves one profile's preferences to the backend and updates the cache. */
+export async function saveProfilePreferences(
+  id: number | null,
+  preferences: SearchPreferences
+): Promise<void> {
+  const key = id != null ? String(id) : DEFAULT_PREF_KEY;
+  const map = { ...(cachedPrefsMap() ?? {}), [key]: preferences };
+  prefsCache = { token: getToken(), map };
+  notify();
+  await persistPreferences(map);
+}
+
+/** Saves preferences for the active profile (used when no explicit profile id is at hand). */
+export function saveActivePreferences(preferences: SearchPreferences): Promise<void> {
+  return saveProfilePreferences(activeProfileIdOf(cachedProfiles()), preferences);
+}
+
+/** Drops a deleted profile's preferences from the backend and the active-profile selection. */
+export async function forgetProfile(id: number): Promise<void> {
+  const map = cachedPrefsMap();
+  if (map && map[String(id)] !== undefined) {
+    const next = { ...map };
+    delete next[String(id)];
+    prefsCache = { token: getToken(), map: next };
+    notify();
+    await persistPreferences(next);
+  }
   if (readJson<number | null>(ACTIVE_KEY, null) === id) writeJson(ACTIVE_KEY, undefined);
 }
 
@@ -135,6 +192,8 @@ export function useResumeProfiles() {
         setError(err instanceof Error ? err.message : 'Could not load your resume profiles.')
       );
     }
+    // Load this user's saved preferences too, so isProfileReady and the search prefill have them.
+    void hydratePreferences();
     return () => {
       window.removeEventListener(CHANGE_EVENT, sync);
       window.removeEventListener('storage', sync);
@@ -149,6 +208,14 @@ export function useResumeProfiles() {
     ready: Boolean(data) || Boolean(error),
     error,
   };
+}
+
+/** The active profile's job preferences, loaded from the backend and kept in sync. Re-renders when
+ *  preferences hydrate, the active profile changes, or preferences are saved. */
+export function useActivePreferences(): SearchPreferences | null {
+  // Riding on useResumeProfiles ties this to the same cache, hydration and re-render signal.
+  useResumeProfiles();
+  return activePreferences();
 }
 
 /** The active profile's full resume: the layout's main resume, or the selected role's. */

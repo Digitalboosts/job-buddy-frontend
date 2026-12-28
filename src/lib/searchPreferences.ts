@@ -1,5 +1,6 @@
-// Job preferences picked during onboarding, used to prefill the dashboard's LinkedIn search.
-// Stored per browser; the dashboard falls back to the saved resume when nothing is stored.
+// Job preferences picked during onboarding, used to prefill the dashboard's job search.
+// Persisted on the backend profile (see roleProfiles), never in browser storage. The helpers here
+// only shape, read and validate the serialized blob — the actual read/write lives in roleProfiles.
 
 export interface SearchPreferences {
   titles: string[];
@@ -11,14 +12,26 @@ export interface SearchPreferences {
   salaryRange?: string;
 }
 
-const KEY = 'jobbuddy_search_preferences';
+// A single namespaced key under the profile's `application_answers` holds every profile's
+// preferences as a JSON map { "<profileId>": SearchPreferences }. It is deliberately not a real
+// application question, so the form-filler never mistakes it for one to answer on a job form.
+export const PREF_ANSWER_KEY = 'jobbuddy_preferences';
 
-export function loadSearchPreferences(): SearchPreferences | null {
+export type ProfilePreferencesMap = Record<string, SearchPreferences>;
+
+/** Reads the preferences map out of a profile's saved application answers. */
+export function parsePreferencesMap(
+  answers: Record<string, unknown> | null | undefined
+): ProfilePreferencesMap {
+  const raw = answers?.[PREF_ANSWER_KEY];
+  if (typeof raw !== 'string') return {};
   try {
-    const raw = window.localStorage.getItem(KEY);
-    return raw ? (JSON.parse(raw) as SearchPreferences) : null;
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as ProfilePreferencesMap)
+      : {};
   } catch {
-    return null;
+    return {};
   }
 }
 
@@ -30,22 +43,6 @@ export function hasRequiredPreferences(preferences: SearchPreferences | null) {
     preferences.salaryRange &&
     preferences.workStyles?.length > 0
   );
-}
-
-export function saveSearchPreferences(preferences: SearchPreferences) {
-  try {
-    window.localStorage.setItem(KEY, JSON.stringify(preferences));
-  } catch {
-    // Storage can be blocked; the dashboard still works with resume defaults.
-  }
-}
-
-export function clearSearchPreferences() {
-  try {
-    window.localStorage.removeItem(KEY);
-  } catch {
-    // Nothing stored, or storage is blocked.
-  }
 }
 
 // LinkedIn search URL filter codes.

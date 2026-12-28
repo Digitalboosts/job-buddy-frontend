@@ -65,7 +65,7 @@ import {
 } from '@/lib/api';
 import { PLATFORMS } from '@/lib/platforms';
 import { buildApplicationProfile as buildApplicationProfileFromResume } from '@/lib/applicationProfile';
-import { useActiveResume, useResumeProfiles } from '@/lib/roleProfiles';
+import { useActivePreferences, useActiveResume, useResumeProfiles } from '@/lib/roleProfiles';
 import SubscribeDialog from '@/components/SubscribeDialog';
 import TailorResumeButton from '@/components/TailorResumeButton';
 import ApplyActivityView, {
@@ -88,13 +88,7 @@ import { syncSubmittedJobs } from '@/lib/appliedJobsSync';
 import { prefilledJobTitles } from '@/lib/jobTitles';
 import JobTitleCombobox from '@/components/ui/JobTitleCombobox';
 import LocationCombobox from '@/components/ui/LocationCombobox';
-import {
-  EXPERIENCE_CODES,
-  JOB_TYPE_CODES,
-  WORK_STYLE_CODES,
-  loadSearchPreferences,
-  type SearchPreferences,
-} from '@/lib/searchPreferences';
+import { EXPERIENCE_CODES, JOB_TYPE_CODES, WORK_STYLE_CODES } from '@/lib/searchPreferences';
 
 const JOB_TYPE_OPTIONS = [
   { value: '', label: 'Any' },
@@ -220,7 +214,7 @@ export default function AutoApplyPanel() {
       void saveProfileDetails({ selected_profile: board }).catch(() => {});
     }
   };
-  const [searchPrefs, setSearchPrefs] = useState<SearchPreferences | null>(null);
+  const searchPrefs = useActivePreferences();
   const [jobType, setJobType] = useState('F');
   const [datePosted, setDatePosted] = useState('r86400');
   const [maxPages, setMaxPages] = useState(2);
@@ -352,14 +346,18 @@ export default function AutoApplyPanel() {
     });
   };
 
-  // Answer to the "auto-apply is off" warning. 'enable' turns auto-pilot on (when the plan and
-  // board allow it) so the next click applies; 'proceed' runs the find-only search now. Either way
-  // we don't warn again this session.
+  // Answer to the "automation is off" warning. 'enable' turns on whichever toggle the dialog is
+  // about — auto-pilot when auto-apply is off, otherwise auto-submit — so the next click runs with
+  // it on; 'proceed' runs now with it off. Either way we don't warn again this session.
   const confirmAutoOff = (action: 'enable' | 'proceed') => {
     autoOffAck.current = true;
     setAutoOffWarn(false);
     if (action === 'enable') {
-      if (!autoPilot) toggleAutoPilot();
+      if (!autoEnabled) {
+        if (!autoPilot) toggleAutoPilot();
+      } else if (!autoSubmit) {
+        toggleAutoSubmit();
+      }
     } else {
       void handleApply();
     }
@@ -387,9 +385,8 @@ export default function AutoApplyPanel() {
 
   // Prefill from onboarding preferences, falling back to the saved resume.
   useEffect(() => {
-    const prefs = loadSearchPreferences();
+    const prefs = searchPrefs;
     const info = resume?.resume_information;
-    setSearchPrefs(prefs);
     setTerm(
       (current) => current || prefs?.titles?.[0] || info?.target_role || info?.job_titles?.[0] || ''
     );
@@ -398,7 +395,7 @@ export default function AutoApplyPanel() {
     if (preferredType) setJobType(preferredType);
     const years = info?.experience_years;
     if (typeof years === 'number') setExperienceYears(years);
-  }, [resume]);
+  }, [resume, searchPrefs]);
 
   const startPolling = () => {
     if (pollRef.current) clearInterval(pollRef.current);
@@ -538,9 +535,10 @@ export default function AutoApplyPanel() {
 
   const handleApply = async () => {
     if (!term.trim() || submitting || isRunning) return;
-    // Auto-apply is off (auto-pilot toggle off, a free plan, or a board that can't auto-apply):
-    // warn once that this run will only find and list jobs — it won't apply for the user.
-    if (!autoEnabled && !autoOffAck.current) {
+    // Warn once if some automation is off before a run: auto-apply off (this run only finds and
+    // lists jobs) or, when auto-apply is on, auto-submit off (the bot fills forms but stops at
+    // review for the user to submit). Auto-apply off takes priority — it means nothing is applied.
+    if (!autoOffAck.current && (!autoEnabled || !autoSubmit)) {
       setAutoOffWarn(true);
       return;
     }
@@ -1765,6 +1763,7 @@ export default function AutoApplyPanel() {
       />
       <AutoOffDialog
         open={autoOffWarn}
+        mode={!autoEnabled ? 'apply' : 'submit'}
         isPaid={isPaid}
         platform={platform}
         canEnable={isPaid && supportsAutoApply(platform)}
@@ -1893,11 +1892,13 @@ function TailorConsentDialog({
   );
 }
 
-// Shown when the user starts a run while auto-apply is off, so they know it will only find and
-// list jobs. Adapts to the reason it is off: a board that can't auto-apply, a free plan, or the
-// auto-pilot toggle simply being off (which the user can turn on right here).
+// One warning dialog, shown before a run when some automation is off. In 'apply' mode auto-apply
+// is off (the run only finds and lists jobs) — the body adapts to the reason: an unsupported board,
+// a free plan, or the auto-pilot toggle simply off. In 'submit' mode auto-apply is on but
+// auto-submit is off, so the bot fills each form and stops at review for the user to submit.
 function AutoOffDialog({
   open,
+  mode,
   isPaid,
   platform,
   canEnable,
@@ -1907,6 +1908,7 @@ function AutoOffDialog({
   onClose,
 }: {
   open: boolean;
+  mode: 'apply' | 'submit';
   isPaid: boolean;
   platform: JobPlatform;
   canEnable: boolean;
@@ -1916,13 +1918,18 @@ function AutoOffDialog({
   onClose: () => void;
 }) {
   const boardUnsupported = !supportsAutoApply(platform);
-  const body = boardUnsupported
-    ? `Auto-apply isn't supported on ${PLATFORM_LABELS[platform]} yet, so this run will only find and list jobs for you to review and apply to yourself. Switch to LinkedIn to apply automatically.`
-    : !isPaid
-      ? `Auto-apply is a paid feature, so this run will only find and list jobs — it won't apply for you. Upgrade to let auto-pilot score matches and apply automatically.`
-      : `Auto-pilot is off, so this run will only find and list jobs — it won't apply for you. Turn it on to automatically apply to jobs scoring ${LOW_MATCH_SCORE}% or higher.`;
+  const title = mode === 'submit' ? 'Auto-submit is off' : 'Auto-apply is off';
+  const body =
+    mode === 'submit'
+      ? `Auto-submit is off, so the bot will fill each ${PLATFORM_LABELS[platform]} form and stop at the review step for you to submit yourself. Turn it on to let the bot submit applications for you.`
+      : boardUnsupported
+        ? `Auto-apply isn't supported on ${PLATFORM_LABELS[platform]} yet, so this run will only find and list jobs for you to review and apply to yourself. Switch to LinkedIn to apply automatically.`
+        : !isPaid
+          ? `Auto-apply is a paid feature, so this run will only find and list jobs — it won't apply for you. Upgrade to let auto-pilot score matches and apply automatically.`
+          : `Auto-pilot is off, so this run will only find and list jobs — it won't apply for you. Turn it on to automatically apply to jobs scoring 55% or higher.`;
+  const proceedLabel = mode === 'submit' ? 'Keep it off' : 'Just find jobs';
   return (
-    // Closing the dialog any other way keeps auto-apply off and does not start a run.
+    // Closing the dialog any other way leaves the toggles as they are and does not start a run.
     <Dialog open={open} onClose={onClose} className="fixed inset-0 z-50">
       <div className="fixed inset-0 bg-black/50 backdrop-blur-sm" aria-hidden="true" />
       <div className="fixed inset-0 flex items-center justify-center p-4">
@@ -1935,24 +1942,39 @@ function AutoOffDialog({
             <X size={16} />
           </button>
           <AlertTriangle size={26} className="mb-4 text-warning" />
-          <DialogTitle className="text-lg font-semibold text-foreground">
-            Auto-apply is off
-          </DialogTitle>
+          <DialogTitle className="text-lg font-semibold text-foreground">{title}</DialogTitle>
           <p className="mt-2 text-sm text-muted-foreground">{body}</p>
-          <div className="mt-5 flex gap-2">
-            <button onClick={onProceed} className="btn-ghost flex-1 justify-center py-2.5">
-              Just find jobs
-            </button>
-            {canEnable ? (
-              <button onClick={onEnable} className="btn-primary flex-1 justify-center py-2.5">
-                <Rocket size={14} />
+          <div className="mt-6 flex flex-col gap-2">
+            {mode === 'submit' ? (
+              <button
+                onClick={onEnable}
+                className="btn-primary w-full justify-center gap-2 whitespace-nowrap py-2.5"
+              >
+                <Send size={15} />
+                Turn on auto-submit
+              </button>
+            ) : canEnable ? (
+              <button
+                onClick={onEnable}
+                className="btn-primary w-full justify-center gap-2 whitespace-nowrap py-2.5"
+              >
+                <Rocket size={15} />
                 Turn on auto-apply
               </button>
             ) : !isPaid ? (
-              <button onClick={onUpgrade} className="btn-primary flex-1 justify-center py-2.5">
+              <button
+                onClick={onUpgrade}
+                className="btn-primary w-full justify-center whitespace-nowrap py-2.5"
+              >
                 Upgrade
               </button>
             ) : null}
+            <button
+              onClick={onProceed}
+              className="btn-ghost w-full justify-center whitespace-nowrap py-2.5"
+            >
+              {proceedLabel}
+            </button>
           </div>
         </DialogPanel>
       </div>
