@@ -5,7 +5,7 @@
 import { getProfileDetails, getToken, type ProfileDetails } from './api';
 import { missingRequiredQuestions } from './applicationQuestions';
 import { isExtensionConfigured, pingExtension } from './extensionBridge';
-import { hasRequiredPreferences, loadSearchPreferences } from './searchPreferences';
+import { hasRequiredPreferences, parsePreferencesMap } from './searchPreferences';
 
 export type SetupStep = 'preferences' | 'questions' | 'extension';
 
@@ -34,11 +34,13 @@ async function loadProfileDetails(): Promise<ProfileDetails | null> {
 /** The first required step that is not done yet, or null once setup is complete. */
 export async function firstIncompleteSetupStep(): Promise<SetupStep | null> {
   if (isSetupKnownComplete()) return null;
-  if (!hasRequiredPreferences(loadSearchPreferences())) return 'preferences';
   const [extension, details] = await Promise.all([
     isExtensionConfigured() ? pingExtension() : Promise.resolve(false),
     loadProfileDetails(),
   ]);
+  // Preferences live on the backend profile now; "done" means at least one profile has them.
+  const prefsMap = parsePreferencesMap(details?.application_answers);
+  if (!Object.values(prefsMap).some(hasRequiredPreferences)) return 'preferences';
   if (missingRequiredQuestions(details?.application_answers).length) return 'questions';
   if (!extension || !details?.linkedin_profile_url) return 'extension';
   markSetupComplete();

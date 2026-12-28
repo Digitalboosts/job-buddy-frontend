@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import AppLayout, { useSavedResume } from '@/components/AppLayout';
 import StepProgress, { StepMeta } from './components/StepProgress';
@@ -11,7 +11,6 @@ import CoverLetterStep from './components/steps/CoverLetterStep';
 import PreferencesStep, { PreferencesData } from './components/steps/PreferencesStep';
 import QuestionsStep from './components/steps/QuestionsStep';
 import ExtensionStep from './components/steps/ExtensionStep';
-import { loadSearchPreferences, saveSearchPreferences } from '@/lib/searchPreferences';
 import { OnboardingSkeleton } from '@/components/ui/PageSkeletons';
 import { prefilledJobTitles } from '@/lib/jobTitles';
 import {
@@ -26,8 +25,10 @@ import {
   forgetProfile,
   profilePreferences,
   refreshResumeProfiles,
+  saveActivePreferences,
   saveProfilePreferences,
   setActiveProfileId,
+  useActivePreferences,
   useResumeProfiles,
 } from '@/lib/roleProfiles';
 
@@ -118,7 +119,7 @@ function OnboardingContent() {
     setRemoveError('');
     try {
       const result = await deleteResumeProfile(profile.id);
-      forgetProfile(profile.id);
+      await forgetProfile(profile.id);
       await refreshResumeProfiles();
       openProfile(result.default_profile_id);
     } catch (err) {
@@ -233,6 +234,23 @@ function RoleSetup({
   });
 
   const profileId = target ? target.id : (mainProfileId ?? undefined);
+
+  // The saved preferences for this profile, from the backend. The useState initializer above runs
+  // once at mount (cache may still be empty); this overlays them, once, as soon as they arrive.
+  const activePrefs = useActivePreferences();
+  const savedPrefs = target?.id ? profilePreferences(target.id) : activePrefs;
+  const appliedSavedPrefs = useRef(false);
+  useEffect(() => {
+    if (appliedSavedPrefs.current || !savedPrefs) return;
+    appliedSavedPrefs.current = true;
+    setPreferences((prev) => ({
+      ...prev,
+      ...savedPrefs,
+      jobStatus: savedPrefs.jobStatus || prev.jobStatus,
+      salaryRange: savedPrefs.salaryRange || prev.salaryRange,
+    }));
+  }, [savedPrefs]);
+
   // The resume this profile applies with, and the role it was written for.
   const info = target
     ? (roleInfo ?? roleResume?.resume_information)
@@ -273,20 +291,9 @@ function RoleSetup({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Editing from the dashboard: start from the saved preferences, and jump straight to them
-  // with ?step=preferences when a resume already exists. Read after mount (browser storage).
+  // Editing from the dashboard: jump straight to the requested step (?step=preferences) when a
+  // resume already exists. The saved preferences are overlaid by the effect above.
   useEffect(() => {
-    if (!target) {
-      const saved = loadSearchPreferences();
-      if (saved) {
-        setPreferences((prev) => ({
-          ...prev,
-          ...saved,
-          jobStatus: saved.jobStatus || prev.jobStatus,
-          salaryRange: saved.salaryRange || prev.salaryRange,
-        }));
-      }
-    }
     if (target ? target.id : savedResume) {
       const requestedStep = new URLSearchParams(window.location.search).get('step');
       const index = steps.findIndex((item) => item.key === requestedStep);
@@ -374,9 +381,10 @@ function RoleSetup({
               setSaving(true);
               setSaveError('');
               try {
-                // The active profile's preferences drive the dashboard search.
-                if (profileId) saveProfilePreferences(profileId, preferences);
-                else saveSearchPreferences(preferences);
+                // The active profile's preferences drive the dashboard search. Saved on the backend
+                // profile, keyed by profile id, so nothing is kept in this browser.
+                if (profileId) await saveProfilePreferences(profileId, preferences);
+                else await saveActivePreferences(preferences);
                 goTo(3);
               } catch (err) {
                 setSaveError(err instanceof Error ? err.message : 'Could not save your details.');

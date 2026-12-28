@@ -33,8 +33,7 @@ import {
   type SearchedJob,
   type TailorResumeJob,
 } from '@/lib/api';
-import { useActiveResume, useResumeProfiles } from '@/lib/roleProfiles';
-import { loadSearchPreferences } from '@/lib/searchPreferences';
+import { useActivePreferences, useActiveResume, useResumeProfiles } from '@/lib/roleProfiles';
 import {
   isSubscriptionRequiredError,
   limitReachedMessage,
@@ -144,7 +143,7 @@ export default function JobSearchPanel() {
   const { activeId: profileId } = useResumeProfiles();
   // The active resume feeds the apply form; search preferences enrich the backend answer context.
   const resume = useActiveResume();
-  const searchPrefs = useMemo(() => loadSearchPreferences(), []);
+  const searchPrefs = useActivePreferences();
 
   const [role, setRole] = useState('');
   const [city, setCity] = useState('');
@@ -209,17 +208,17 @@ export default function JobSearchPanel() {
   const subscription = useSubscription();
   const tailorReached = 'usage' in subscription && tailorLimitReached(subscription.usage);
 
-  const titleDefaults = useMemo(() => loadSearchPreferences()?.titles ?? [], []);
+  const titleDefaults = useMemo(() => searchPrefs?.titles ?? [], [searchPrefs]);
 
   // Prefill the role and city from the saved search preferences for a one-click first search.
+  // Runs again if preferences arrive from the backend after mount.
   useEffect(() => {
-    const prefs = loadSearchPreferences();
-    if (prefs?.titles?.[0]) setRole((current) => current || prefs.titles![0]);
-    const firstLocation = prefs?.locations?.[0];
+    if (searchPrefs?.titles?.[0]) setRole((current) => current || searchPrefs.titles![0]);
+    const firstLocation = searchPrefs?.locations?.[0];
     // Preferences store LinkedIn location strings ("Bengaluru, Karnataka, India"); the search API
     // wants just the city, so take the part before the first comma.
     if (firstLocation) setCity((current) => current || firstLocation.split(',')[0].trim());
-  }, []);
+  }, [searchPrefs]);
 
   // Restore the Auto-pilot preference after mount (localStorage is client-only).
   useEffect(() => {
