@@ -10,7 +10,7 @@ export default function AppliedJobsPage() {
         <div className="mb-6">
           <h1 className="text-xl font-semibold text-foreground">Applications</h1>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Every job the LinkedIn Apply Bot has submitted
+            Every job the JobBuddy Apply Bot has submitted
           </p>
         </div>
 

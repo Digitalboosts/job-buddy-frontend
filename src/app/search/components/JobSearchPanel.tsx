@@ -1,9 +1,11 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   Banknote,
+  Briefcase,
   Building2,
   CheckCircle2,
   ChevronLeft,
@@ -15,25 +17,25 @@ import {
   Loader2,
   MapPin,
   Search,
-  Send,
   Sparkles,
+  X,
 } from 'lucide-react';
 import {
   ApiError,
+  addAppliedJobs,
   getAppliedJobs,
-  getToken,
   matchJobs,
   searchJobs,
   tailorResume,
   tailoredResumeIdOf,
-  JOBPILOT_API_BASE_URL,
+  type AppliedJobRecord,
   type JobSalary,
   type JobSearchResponse,
   type MatchableJob,
   type SearchedJob,
   type TailorResumeJob,
 } from '@/lib/api';
-import { useActivePreferences, useActiveResume, useResumeProfiles } from '@/lib/roleProfiles';
+import { useActivePreferences, useResumeProfiles } from '@/lib/roleProfiles';
 import {
   isSubscriptionRequiredError,
   limitReachedMessage,
@@ -42,26 +44,9 @@ import {
   tailorLimitReached,
   tailorLimitReachedMessage,
 } from '@/lib/subscription';
-import { APPLIED_JOBS_UPDATED_EVENT, syncSubmittedJobs } from '@/lib/appliedJobsSync';
-import { buildApplicationProfile } from '@/lib/applicationProfile';
-import {
-  clearApplicationState,
-  getExtensionState,
-  isExtensionConfigured,
-  pingExtension,
-  platformFromUrl,
-  startJobApplication,
-  type ApplicationBackendContext,
-  type ApplicationStatus,
-  type CollectedJob,
-} from '@/lib/extensionBridge';
+import { APPLIED_JOBS_UPDATED_EVENT } from '@/lib/appliedJobsSync';
 import SubscribeDialog from '@/components/SubscribeDialog';
 import TailorResumeButton from '@/components/TailorResumeButton';
-import ApplyActivityView, {
-  appendApplyEvent,
-  type ApplyActivityJob,
-  type ApplyEvent,
-} from '@/components/ApplyActivityView';
 import JobTitleCombobox from '@/components/ui/JobTitleCombobox';
 import { Skeleton } from '@/components/ui/LoadingSkeleton';
 
@@ -85,19 +70,6 @@ const COUNTRY_OPTIONS = [
 const PAGE_SIZE_OPTIONS = [10, 20, 50];
 const DEFAULT_PAGE_SIZE = 20;
 
-// Short labels for the Apply button while the extension drives the form.
-const APPLY_STATUS_LABELS: Record<ApplicationStatus, string> = {
-  idle: 'Apply',
-  opening: 'Opening…',
-  filling: 'Filling…',
-  needs_answers: 'Answering…',
-  submitting: 'Submitting…',
-  paused: 'Paused',
-  manual: 'Finish in tab',
-  submitted: 'Applied',
-  error: 'Retry',
-};
-
 interface ActiveQuery {
   role: string;
   city: string;
@@ -107,8 +79,6 @@ interface ActiveQuery {
 // The last search's results are kept in localStorage so reopening the page shows the list
 // instantly, without re-calling the search API every time. The user refreshes with "Find jobs".
 const SEARCH_CACHE_KEY = 'jobbuddy_search_cache';
-// Remembers whether the user left Auto-pilot (search → match → apply in one press) on.
-const AUTO_PILOT_KEY = 'jobbuddy_search_autopilot';
 
 interface SearchCache {
   data: JobSearchResponse;
@@ -141,8 +111,7 @@ function saveSearchCache(cache: SearchCache) {
 
 export default function JobSearchPanel() {
   const { activeId: profileId } = useResumeProfiles();
-  // The active resume feeds the apply form; search preferences enrich the backend answer context.
-  const resume = useActiveResume();
+  // Search preferences prefill the search bar and enrich the resume-match context.
   const searchPrefs = useActivePreferences();
 
   const [role, setRole] = useState('');
@@ -151,48 +120,21 @@ export default function JobSearchPanel() {
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
   const [data, setData] = useState<JobSearchResponse | null>(null);
+  // LinkedIn-style browser: the job whose details fill the right pane, and whether the details pane
+  // is open. When closed, the list takes the full width; clicking a job reopens it.
+  const [selectedId, setSelectedId] = useState<string>('');
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [activeQuery, setActiveQuery] = useState<ActiveQuery | null>(null);
   // When the list came from localStorage (not a fresh fetch), show when it was last searched.
   const [restoredAt, setRestoredAt] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [matching, setMatching] = useState(false);
-  // Which job's apply is being started, the live extension status, and whether an application is
-  // still in flight — the Apply flow mirrors the dashboard: the extension drives the form.
-  const [applyingId, setApplyingId] = useState('');
-  const [applicationStatus, setApplicationStatus] = useState<ApplicationStatus | ''>('');
-  const [applicationBusy, setApplicationBusy] = useState(false);
-  // The live activity panel: the job being applied to and the ordered log of what the extension
-  // did, so the user can watch each step unfold instead of just a spinner.
-  const [applicationJob, setApplicationJob] = useState<ApplyActivityJob | null>(null);
-  const [applicationEvents, setApplicationEvents] = useState<ApplyEvent[]>([]);
+  // Manual apply tracking: the set of jobs already marked applied (seeded from the backend), the
+  // job whose posting the user just opened (so the details pane can prompt "mark as applied"), and
+  // the job currently being recorded as applied.
   const [appliedIds, setAppliedIds] = useState<Set<string>>(new Set());
-  // Poll the extension only while an application is running, and ignore polls from a previous
-  // apply (stateRevision bumps each time a new one starts).
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const stateRevision = useRef(0);
-  // Auto-apply-all: a client-side queue that applies to each matched, unapplied job in turn, so the
-  // user doesn't click Apply on every card. Kept in a ref so the apply-polling loop (a long-lived
-  // closure) always reads the live queue; applyNextRef points at the latest queue-advance function.
-  const autoApplyRef = useRef<{
-    running: boolean;
-    queue: SearchedJob[];
-    done: number;
-    total: number;
-  }>({
-    running: false,
-    queue: [],
-    done: 0,
-    total: 0,
-  });
-  const applyNextRef = useRef<() => void>(() => {});
-  const [autoApplyActive, setAutoApplyActive] = useState(false);
-  const [autoApplyProgress, setAutoApplyProgress] = useState<{
-    done: number;
-    total: number;
-  } | null>(null);
-  // Auto-pilot: when on, one press of "Find jobs" runs the whole chain — search, match every result
-  // to the resume, then auto-apply to the matched jobs. Persisted so the choice sticks per browser.
-  const [autoPilot, setAutoPilot] = useState(false);
+  const [pendingApplyId, setPendingApplyId] = useState('');
+  const [markingId, setMarkingId] = useState('');
   // Resume tailoring: which job is in-flight, and the ready PDF link per job (so a slow request's
   // result stays openable even if the browser blocked the auto-opened tab).
   const [tailoringId, setTailoringId] = useState('');
@@ -220,27 +162,6 @@ export default function JobSearchPanel() {
     if (firstLocation) setCity((current) => current || firstLocation.split(',')[0].trim());
   }, [searchPrefs]);
 
-  // Restore the Auto-pilot preference after mount (localStorage is client-only).
-  useEffect(() => {
-    try {
-      setAutoPilot(window.localStorage.getItem(AUTO_PILOT_KEY) === '1');
-    } catch {
-      // Private mode / blocked storage — fall back to Auto-pilot off.
-    }
-  }, []);
-
-  const toggleAutoPilot = () => {
-    setAutoPilot((value) => {
-      const next = !value;
-      try {
-        window.localStorage.setItem(AUTO_PILOT_KEY, next ? '1' : '0');
-      } catch {
-        // Ignore storage failures; the toggle still works for this session.
-      }
-      return next;
-    });
-  };
-
   // Restore the last search from localStorage after mount (not during render, to avoid an SSR
   // hydration mismatch), so the list is on screen without re-calling the search API.
   useEffect(() => {
@@ -257,8 +178,8 @@ export default function JobSearchPanel() {
     }
   }, []);
 
-  // The applied set, read from the backend. Re-read whenever the extension records a new
-  // submission (syncSubmittedJobs fires APPLIED_JOBS_UPDATED_EVENT) so a card flips to "Applied".
+  // The applied set, read from the backend. Re-read whenever a job is marked applied (which fires
+  // APPLIED_JOBS_UPDATED_EVENT) so the list and details flip to "Applied".
   const refreshApplied = useCallback(async () => {
     try {
       const response = await getAppliedJobs();
@@ -287,6 +208,29 @@ export default function JobSearchPanel() {
     // fresh time only for a new fetch (runSearch clears restoredAt).
     saveSearchCache({ data, activeQuery, pageSize, savedAt: restoredAt ?? Date.now() });
   }, [data, activeQuery, pageSize, restoredAt]);
+
+  // Keep a job selected for the details pane: preserve the current pick across re-scores, otherwise
+  // fall back to the first result. Clear it when there are no results.
+  useEffect(() => {
+    if (!data || data.jobs.length === 0) {
+      setSelectedId('');
+      return;
+    }
+    setSelectedId((current) =>
+      current && data.jobs.some((job) => job.job_id === current) ? current : data.jobs[0].job_id
+    );
+  }, [data]);
+
+  const selectedJob = useMemo(
+    () => data?.jobs.find((job) => job.job_id === selectedId) ?? null,
+    [data, selectedId]
+  );
+
+  // Open the details pane for the clicked job.
+  const openJob = (jobId: string) => {
+    setSelectedId(jobId);
+    setDetailsOpen(true);
+  };
 
   const showError = (e: unknown, reason: string) => {
     if (isSubscriptionRequiredError(e)) {
@@ -330,63 +274,6 @@ export default function JobSearchPanel() {
     }
   };
 
-  // Auto-pilot: one press runs the whole chain — search, score every result against the resume,
-  // then auto-apply to the matched jobs, best match first. Each step reports progress in the notice
-  // and hands its result straight to the next (no waiting on React state in between).
-  const runAutoPilot = async (query: ActiveQuery) => {
-    if (!isExtensionConfigured()) {
-      setError(
-        'Extension is not configured. Set NEXT_PUBLIC_LINKEDIN_EXTENSION_ID in .env and restart the dev server.'
-      );
-      return;
-    }
-
-    // 1) Search.
-    const result = await runSearch(query, 1);
-    if (!result) return; // search error already shown
-    if (result.jobs.length === 0) {
-      setNotice(
-        'Auto-pilot: no jobs found for this search. Try a different role, city or country.'
-      );
-      return;
-    }
-
-    // 2) Match every result against the active resume.
-    setMatching(true);
-    setNotice(`Auto-pilot: matching ${result.jobs.length} jobs to your resume…`);
-    let scoredJobs: SearchedJob[];
-    try {
-      const { jobs: matched } = await matchJobs(result.jobs as MatchableJob[], profileId);
-      const byId = new Map(matched.map((job) => [String(job.job_id), job.match ?? null]));
-      scoredJobs = result.jobs.map((job) => ({
-        ...job,
-        match: byId.has(job.job_id) ? byId.get(job.job_id)! : (job.match ?? null),
-      }));
-      setData((prev) => (prev ? { ...prev, jobs: scoredJobs } : prev));
-      setPrevScores({});
-    } catch (e) {
-      showError(e, 'match jobs with your resume');
-      return;
-    } finally {
-      setMatching(false);
-    }
-
-    // 3) Auto-apply to the matched, not-yet-applied jobs, best match first.
-    const candidates = scoredJobs
-      .filter((job) => job.url && job.match?.score != null && !appliedIds.has(job.job_id))
-      .sort((a, b) => (b.match?.score ?? 0) - (a.match?.score ?? 0));
-    if (candidates.length === 0) {
-      setNotice(
-        'Auto-pilot: searched and matched, but no job scored high enough with a link to apply to.'
-      );
-      return;
-    }
-    setNotice(
-      `Auto-pilot: applying to ${candidates.length} matched job${candidates.length > 1 ? 's' : ''}…`
-    );
-    await launchAutoApply(candidates);
-  };
-
   const handleSubmit = (event?: React.FormEvent) => {
     event?.preventDefault();
     const trimmed = role.trim();
@@ -394,10 +281,8 @@ export default function JobSearchPanel() {
       setError('Enter a job title or role to search.');
       return;
     }
-    if (loading || matching || autoApplyActive) return;
-    const query = { role: trimmed, city: city.trim(), country };
-    if (autoPilot) void runAutoPilot(query);
-    else void runSearch(query, 1);
+    if (loading || matching) return;
+    void runSearch({ role: trimmed, city: city.trim(), country }, 1);
   };
 
   const goToPage = (page: number) => {
@@ -475,288 +360,44 @@ export default function JobSearchPanel() {
     }
   };
 
-  // The backend context the extension uses to answer apply-form questions from the user's resume
-  // and search preferences. Mirrors the dashboard's so the two apply flows behave the same.
-  const buildApplicationBackend = (): ApplicationBackendContext => ({
-    apiBaseUrl: JOBPILOT_API_BASE_URL,
-    token: getToken() || '',
-    answerEndpoint: '/application/answer/',
-    resumeEndpoint: '/resume/',
-    ...(profileId ? { profileId } : {}),
-    preferences: {
-      titles: searchPrefs?.titles?.length ? searchPrefs.titles : [role.trim()].filter(Boolean),
-      locations: [city.trim(), ...(searchPrefs?.locations ?? [])].filter(Boolean),
-      work_styles: searchPrefs?.workStyles ?? [],
-      experience_level: searchPrefs?.experienceLevel ?? '',
-      job_status: searchPrefs?.jobStatus ?? '',
-      ...(searchPrefs?.salaryRange && searchPrefs.salaryRange !== 'Prefer not to share'
-        ? { expected_salary: searchPrefs.salaryRange }
-        : {}),
-    },
-  });
-
-  // A search result is an external career-page posting; map it to the job shape the extension
-  // applies to, picking the adapter from the posting URL.
-  const toCollectedJob = (job: SearchedJob): CollectedJob => ({
-    job_id: job.job_id,
-    platform: platformFromUrl(job.url),
-    title: job.title || '',
-    company: job.company || '',
-    location: job.location || '',
-    url: job.url,
-    collection_status: 'collected',
-    description: job.description,
-    match: job.match ?? null,
-  });
-
-  const stopApplyPolling = () => {
-    if (pollRef.current) clearInterval(pollRef.current);
-    pollRef.current = null;
-  };
-
-  const pushEvent = (status: ApplicationStatus, detail?: string) => {
-    setApplicationEvents((prev) => appendApplyEvent(prev, status, detail));
-  };
-
-  // Close the activity panel once the run is over (kept open while the extension is working).
-  const dismissApplication = () => {
-    if (applicationBusy) return;
-    setApplicationJob(null);
-    setApplicationEvents([]);
-    setApplicationStatus('');
-  };
-
-  // While an application runs, mirror the extension's status and report confirmed submissions to
-  // POST /jobs/applied/ (syncSubmittedJobs). Stop once the extension reaches a terminal state.
-  const startApplyPolling = () => {
-    stopApplyPolling();
-    const revision = stateRevision.current;
-    pollRef.current = setInterval(async () => {
-      if (revision !== stateRevision.current) return;
-      try {
-        const state = await getExtensionState();
-        if (revision !== stateRevision.current) return;
-        const status = state.applicationState?.status ?? '';
-        setApplicationStatus(status);
-        if (status) {
-          const questionCount = state.applicationState?.questions?.length ?? 0;
-          pushEvent(
-            status,
-            status === 'needs_answers' && questionCount
-              ? `${questionCount} question${questionCount > 1 ? 's' : ''}`
-              : status === 'error'
-                ? state.applicationState?.error
-                : undefined
-          );
-        }
-        void syncSubmittedJobs(state.jobs ?? [], state.applicationState).catch(() => undefined);
-        // 'manual' means the bot handed the form back for the user to finish — treat it, like
-        // 'submitted'/'error'/'idle', as the end of our watch.
-        if (!['opening', 'filling', 'needs_answers', 'submitting', 'paused'].includes(status)) {
-          stopApplyPolling();
-          setApplicationBusy(false);
-          setApplyingId('');
-          const auto = autoApplyRef.current;
-          if (auto.running) {
-            // Auto-apply run: count this job as processed and move on to the next. Per-job notices
-            // stay quiet so the run shows one combined summary at the end (errors don't stop it —
-            // only a hit plan limit, handled in beginApply, does).
-            auto.done += 1;
-            setApplicationJob(null);
-            setApplicationEvents([]);
-            setApplicationStatus('');
-            setAutoApplyProgress({ done: auto.done, total: auto.total });
-            setTimeout(() => applyNextRef.current(), 1200);
-          } else if (status === 'submitted') {
-            setNotice('Application submitted through the extension.');
-          } else if (status === 'manual') {
-            setNotice('The form is open in the extension — finish the last steps there.');
-          } else if (status === 'error') {
-            setError(state.applicationState?.error || 'The apply bot could not finish this job.');
-          }
-        }
-      } catch {
-        // Extension reloads drop a poll; keep trying until the revision changes.
-      }
-    }, 2500);
-  };
-
-  useEffect(() => () => stopApplyPolling(), []);
-
-  // Core apply: hand one job to the extension and start watching it. The caller guarantees no other
-  // application is in flight (both the single-apply button and the auto-apply queue gate on that).
-  // Returns true when the apply actually started.
-  const beginApply = async (job: SearchedJob): Promise<boolean> => {
-    if (!job.url || job.match?.score == null || appliedIds.has(job.job_id)) return false;
-
-    if (!isExtensionConfigured()) {
-      setError(
-        'Extension is not configured. Set NEXT_PUBLIC_LINKEDIN_EXTENSION_ID in .env and restart the dev server.'
-      );
-      return false;
-    }
-
-    setApplyingId(job.job_id);
-    try {
-      const connected = await pingExtension();
-      if (!connected) {
-        throw new Error(
-          'JobBuddy extension not found. Install or enable it in Chrome, then reload this tab.'
-        );
-      }
-      const plan = await refreshSubscription();
-      if ('usage' in plan && plan.usage.can_apply === 0) {
-        setError(limitReachedMessage(plan.usage));
-        setPaywallReason('apply to jobs');
-        setApplyingId('');
-        return false;
-      }
-      stateRevision.current++;
-      await startJobApplication(
-        toCollectedJob(job),
-        buildApplicationProfile(resume),
-        buildApplicationBackend(),
-        1,
-        // Let the bot submit on boards that support it; LinkedIn always submits.
-        true,
-        // If this job was tailored, upload that resume at the form's resume step.
-        tailoredUrls[job.job_id]
-      );
-      setApplicationBusy(true);
-      setApplicationStatus('opening');
-      setApplicationJob({ title: job.title, company: job.company, url: job.url });
-      setApplicationEvents([{ status: 'opening', at: Date.now() }]);
-      startApplyPolling();
-      return true;
-    } catch (e) {
-      showError(e, 'apply to jobs');
-      setApplyingId('');
-      return false;
-    }
-  };
-
-  // Apply flow (same as the dashboard): the job must be matched first, then the extension opens
-  // the posting and fills the form from the resume. No match score means no Apply yet.
-  const handleApply = async (job: SearchedJob) => {
-    if (applyingId || applicationBusy || autoApplyRef.current.running || appliedIds.has(job.job_id))
-      return;
-    if (job.match?.score == null) {
-      setError('Match this job with your resume first, then apply.');
-      return;
-    }
+  // Manual apply: open the posting in a new tab and remember the job so the details pane can prompt
+  // the user to confirm once they've finished applying on the site.
+  const handleApply = (job: SearchedJob) => {
+    if (!job.url || appliedIds.has(job.job_id)) return;
     setError('');
     setNotice('');
-    await beginApply(job);
+    window.open(job.url, '_blank', 'noopener,noreferrer');
+    setPendingApplyId(job.job_id);
   };
 
-  // The matched, not-yet-applied jobs on screen, best match first — the pool Auto-apply works
-  // through. Applying needs a match score (the form fills against a scored resume) and a URL.
-  const autoApplyCandidates = useMemo(
-    () =>
-      (data?.jobs ?? [])
-        .filter((job) => job.url && job.match?.score != null && !appliedIds.has(job.job_id))
-        .sort((a, b) => (b.match?.score ?? 0) - (a.match?.score ?? 0)),
-    [data, appliedIds]
-  );
-
-  const finishAutoApply = (stoppedEarly = false) => {
-    const { done, total } = autoApplyRef.current;
-    autoApplyRef.current = { running: false, queue: [], done: 0, total: 0 };
-    setAutoApplyActive(false);
-    setAutoApplyProgress(null);
-    if (!stoppedEarly && total > 0) {
-      setNotice(`Auto-apply finished — processed ${done} of ${total} job${total > 1 ? 's' : ''}.`);
-    }
-  };
-
-  // Abort an application that is in flight. Tears down our watch (bumping the revision so the
-  // in-flight poll bails and can't advance the auto-apply queue), tells the extension to stop and
-  // reset to idle, and ends any auto-apply run. Best-effort: the panel reflects the stop even if the
-  // extension is slow or gone.
-  const stopApplication = async () => {
-    stateRevision.current++;
-    stopApplyPolling();
-    setApplicationBusy(false);
-    setApplyingId('');
-    if (autoApplyRef.current.running) finishAutoApply(true);
-    setNotice('Application stopped.');
-    try {
-      await clearApplicationState();
-    } catch {
-      // The extension may be reloading or gone; the UI already shows the stop.
-    }
-  };
-
-  // Apply to the next job in the queue; when it's empty, wrap up. The apply-polling loop calls this
-  // (via applyNextRef) each time a job reaches a terminal state, so the batch runs hands-free.
-  const applyNextInQueue = async () => {
-    const run = autoApplyRef.current;
-    if (!run.running) return;
-    let job: SearchedJob | undefined;
-    while (run.queue.length > 0) {
-      const candidate = run.queue.shift()!;
-      // Skip any that got applied (e.g. in another tab) since the queue was built.
-      if (candidate.url && candidate.match?.score != null && !appliedIds.has(candidate.job_id)) {
-        job = candidate;
-        break;
-      }
-    }
-    if (!job) {
-      finishAutoApply();
-      return;
-    }
-    const started = await beginApply(job);
-    // Could not start (plan limit hit, or extension gone) — stop the run; the reason is already shown.
-    if (!started) finishAutoApply(true);
-  };
-
-  // Keep applyNextRef pointing at the latest closure so the polling loop always advances the queue
-  // using current state (applied set, tailored resumes).
-  useEffect(() => {
-    applyNextRef.current = applyNextInQueue;
-  });
-
-  // Kick off a hands-free apply run over an explicit list of matched jobs. Shared by the manual
-  // "Auto-apply all" button and the Auto-pilot pipeline. Returns false if it couldn't start.
-  const launchAutoApply = async (jobsToApply: SearchedJob[]): Promise<boolean> => {
-    if (jobsToApply.length === 0) return false;
-    if (!isExtensionConfigured()) {
-      setError(
-        'Extension is not configured. Set NEXT_PUBLIC_LINKEDIN_EXTENSION_ID in .env and restart the dev server.'
-      );
-      return false;
-    }
-    autoApplyRef.current = {
-      running: true,
-      queue: [...jobsToApply],
-      done: 0,
-      total: jobsToApply.length,
-    };
-    setAutoApplyActive(true);
-    setAutoApplyProgress({ done: 0, total: jobsToApply.length });
-    await applyNextInQueue();
-    return true;
-  };
-
-  // Start applying to every matched, unapplied job on screen, one after another.
-  const startAutoApplyAll = async () => {
-    if (applyingId || applicationBusy || autoApplyRef.current.running || loading || matching)
-      return;
-    if (autoApplyCandidates.length === 0) {
-      setError('Match these jobs with your resume first, then auto-apply.');
-      return;
-    }
+  // Record a job as applied on the backend so it shows as "Applied" here and on the Applied jobs
+  // page. Optimistically flips the UI, then fires the shared event so every listener re-syncs.
+  const handleMarkApplied = async (job: SearchedJob) => {
+    if (markingId || appliedIds.has(job.job_id)) return;
+    setMarkingId(job.job_id);
     setError('');
-    setNotice(
-      `Auto-apply started — ${autoApplyCandidates.length} job${autoApplyCandidates.length > 1 ? 's' : ''} queued.`
-    );
-    await launchAutoApply(autoApplyCandidates);
-  };
-
-  const stopAutoApplyAll = () => {
-    if (!autoApplyRef.current.running) return;
-    finishAutoApply(true);
-    setNotice('Auto-apply stopped.');
+    setNotice('');
+    try {
+      const record: AppliedJobRecord = {
+        job_id: job.job_id,
+        title: job.title,
+        company: job.company,
+        location: job.location,
+        url: job.url,
+        applied_status: true,
+        applied_at: new Date().toISOString(),
+      };
+      await addAppliedJobs([record]);
+      setAppliedIds((prev) => new Set(prev).add(job.job_id));
+      setPendingApplyId((current) => (current === job.job_id ? '' : current));
+      window.dispatchEvent(new Event(APPLIED_JOBS_UPDATED_EVENT));
+      void refreshSubscription();
+      setNotice(`Marked "${job.title || 'this job'}" as applied.`);
+    } catch (e) {
+      showError(e, 'mark this job as applied');
+    } finally {
+      setMarkingId('');
+    }
   };
 
   const handleTailor = async (job: SearchedJob) => {
@@ -799,26 +440,17 @@ export default function JobSearchPanel() {
     }
   };
 
-  const canSearch = role.trim().length > 0 && !loading && !matching && !autoApplyActive;
-  // Any pipeline phase in flight — used to lock the search inputs until it's done.
-  const pipelineBusy = loading || matching || autoApplyActive;
-  // The submit button's label reflects which phase Auto-pilot is in.
-  const findLabel = !autoPilot
-    ? 'Find jobs'
-    : autoApplyActive
-      ? 'Applying…'
-      : matching
-        ? 'Matching…'
-        : loading
-          ? 'Searching…'
-          : 'Find & apply';
+  const canSearch = role.trim().length > 0 && !loading && !matching;
+  // Lock the search inputs while a search or a resume match is running.
+  const pipelineBusy = loading || matching;
+  const findLabel = loading ? 'Searching…' : 'Find jobs';
   const scoredCount = data ? data.jobs.filter((job) => job.match?.score != null).length : 0;
   const restoredAgo = restoredAt != null ? formatPosted(new Date(restoredAt).toISOString()) : null;
 
   return (
-    <section className="card overflow-hidden fade-in" aria-label="Search and apply to jobs">
-      {/* Header + search bar — hidden while the live apply preview is up, to focus on it */}
-      {!applicationJob && (
+    <div className="fade-in space-y-4" aria-label="Search and browse jobs">
+      {/* Header + search bar */}
+      <section className="card overflow-hidden">
         <div className="border-b border-border bg-gradient-to-br from-primary/5 via-card to-card p-5 sm:p-6">
           <div className="mb-4 flex items-start gap-3">
             <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
@@ -895,49 +527,10 @@ export default function JobSearchPanel() {
               disabled={!canSearch}
               className="btn-primary glow-primary h-11 justify-center px-6 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {pipelineBusy ? (
-                <Loader2 size={16} className="animate-spin" />
-              ) : autoPilot ? (
-                <Send size={16} />
-              ) : (
-                <Search size={16} />
-              )}
+              {pipelineBusy ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />}
               {findLabel}
             </button>
           </form>
-
-          {/* Auto-pilot: one press runs search → match → apply with no further clicks. */}
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2">
-            <div className="flex items-center gap-2">
-              <Sparkles size={14} className="flex-shrink-0 text-primary" />
-              <div>
-                <p className="text-xs font-semibold text-foreground">Auto-pilot</p>
-                <p className="text-2xs text-muted-foreground">
-                  One press finds jobs, matches them to your resume, then applies to the matches.
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoPilot}
-              onClick={toggleAutoPilot}
-              disabled={pipelineBusy}
-              title={autoPilot ? 'Auto-pilot is on' : 'Turn Auto-pilot on'}
-              className="flex flex-shrink-0 items-center gap-2 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <span className="text-2xs font-semibold text-muted-foreground">
-                {autoPilot ? 'On' : 'Off'}
-              </span>
-              <span
-                className={`relative h-5 w-9 rounded-full transition-colors ${autoPilot ? 'bg-primary' : 'bg-muted-foreground/30'}`}
-              >
-                <span
-                  className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${autoPilot ? 'left-4' : 'left-0.5'}`}
-                />
-              </span>
-            </button>
-          </div>
 
           {/* Page size + result meta */}
           <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-2xs text-muted-foreground">
@@ -996,129 +589,132 @@ export default function JobSearchPanel() {
           {error && <Alert tone="danger">{error}</Alert>}
           {!error && notice && <Alert tone="success">{notice}</Alert>}
         </div>
-      )}
+      </section>
 
-      {applicationJob && (
-        <ApplyActivityView
-          job={applicationJob}
-          events={applicationEvents}
-          busy={applicationBusy}
-          onDismiss={dismissApplication}
-          onStop={stopApplication}
-        />
-      )}
-
-      {/* Results */}
+      {/* Results — a LinkedIn-style browser: the list on the left, the selected job's full
+          details on the right. On narrow screens the details pane slides over the list. */}
       {loading && !data ? (
-        <ResultsSkeleton />
+        <section className="card overflow-hidden">
+          <ResultsSkeleton />
+        </section>
       ) : data && data.jobs.length > 0 ? (
-        <div>
-          <div className="flex flex-wrap items-center gap-3 px-5 py-3 sm:px-6">
-            <h3 className="text-sm font-semibold text-foreground">
-              Page {data.page} of {data.total_pages}
-            </h3>
+        <section className="card overflow-hidden">
+          {/* Toolbar */}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-4 py-3 sm:px-5">
+            <div className="flex items-baseline gap-2">
+              <h3 className="text-sm font-semibold text-foreground">
+                {data.total} job{data.total === 1 ? '' : 's'}
+              </h3>
+              <span className="text-2xs text-muted-foreground">
+                Page {data.page} of {data.total_pages}
+              </span>
+            </div>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => void handleMatch()}
-                disabled={matching || loading || autoApplyActive}
+                disabled={matching || loading}
                 className={`${scoredCount ? 'btn-ghost' : 'btn-primary glow-primary'} px-3 py-1.5 text-xs disabled:opacity-50`}
                 title="Score these jobs against your active resume"
               >
                 {matching ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
                 {scoredCount ? 'Re-match' : 'Match with resume'}
               </button>
-              {autoApplyActive ? (
-                <button
-                  type="button"
-                  onClick={stopAutoApplyAll}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-danger/30 bg-danger/10 px-3 py-1.5 text-xs font-semibold text-danger transition-colors hover:bg-danger/20"
-                  title="Stop the auto-apply run after the current job"
-                >
-                  <Loader2 size={13} className="animate-spin" />
-                  Stop
-                  {autoApplyProgress
-                    ? ` · ${autoApplyProgress.done}/${autoApplyProgress.total}`
-                    : ''}
-                </button>
+            </div>
+          </div>
+
+          {/* Two panes: list + details. With the details pane closed, the list is full-width. */}
+          <div
+            className={`grid grid-cols-1 lg:h-[calc(100vh-15rem)] lg:min-h-[560px] ${
+              detailsOpen ? 'lg:grid-cols-[minmax(0,400px)_1fr]' : ''
+            }`}
+          >
+            {/* Left — the job list */}
+            <ul
+              className={`${detailsOpen ? 'hidden lg:block lg:border-r lg:border-border' : 'block'} space-y-2 overflow-y-auto scrollbar-thin bg-muted/30 p-3 sm:p-4`}
+            >
+              {data.jobs.map((job) => (
+                <JobListRow
+                  key={job.job_id}
+                  job={job}
+                  selected={job.job_id === selectedId}
+                  applied={appliedIds.has(job.job_id)}
+                  onSelect={() => openJob(job.job_id)}
+                />
+              ))}
+            </ul>
+
+            {/* Right — the selected job's details */}
+            <div
+              className={`${
+                detailsOpen ? 'block' : 'hidden'
+              } overflow-y-auto scrollbar-thin bg-muted/20`}
+            >
+              {selectedJob ? (
+                <JobDetails
+                  job={selectedJob}
+                  applied={appliedIds.has(selectedJob.job_id)}
+                  pendingApply={pendingApplyId === selectedJob.job_id}
+                  marking={markingId === selectedJob.job_id}
+                  onApply={() => handleApply(selectedJob)}
+                  onMarkApplied={() => void handleMarkApplied(selectedJob)}
+                  onClose={() => setDetailsOpen(false)}
+                  tailoring={tailoringId === selectedJob.job_id}
+                  tailorDisabled={Boolean(tailoringId) || loading}
+                  tailorLimitReached={tailorReached}
+                  tailorRemaining={
+                    'usage' in subscription
+                      ? subscription.usage.remaining?.tailor_resumes
+                      : undefined
+                  }
+                  tailorLimitTitle={
+                    'usage' in subscription
+                      ? tailorLimitReachedMessage(subscription.usage)
+                      : undefined
+                  }
+                  tailoredUrl={tailoredUrls[selectedJob.job_id]}
+                  onTailor={() => handleTailor(selectedJob)}
+                  onTailorUpgrade={() => setPaywallReason('tailor your resume')}
+                  tailoredResumeId={tailoredResumeIds[selectedJob.job_id]}
+                  rematching={
+                    rematchResumeId != null &&
+                    rematchResumeId === tailoredResumeIds[selectedJob.job_id]
+                  }
+                  matchDisabled={matching}
+                  prevScore={prevScores[selectedJob.job_id]}
+                  onMatchAll={() =>
+                    void handleMatchWithTailored(tailoredResumeIds[selectedJob.job_id])
+                  }
+                />
               ) : (
-                <button
-                  type="button"
-                  onClick={() => void startAutoApplyAll()}
-                  disabled={
-                    matching ||
-                    loading ||
-                    Boolean(applyingId) ||
-                    applicationBusy ||
-                    autoApplyCandidates.length === 0
-                  }
-                  className="btn-primary glow-primary px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
-                  title={
-                    autoApplyCandidates.length === 0
-                      ? 'Match jobs with your resume first, then auto-apply'
-                      : 'Apply to every matched job automatically, one after another'
-                  }
-                >
-                  <Send size={13} />
-                  Auto-apply all
-                  {autoApplyCandidates.length ? ` (${autoApplyCandidates.length})` : ''}
-                </button>
+                <div className="flex h-full items-center justify-center p-10 text-center text-xs text-muted-foreground">
+                  Select a job to see its details.
+                </div>
               )}
             </div>
           </div>
 
-          <ul className="space-y-2 border-t border-border bg-muted/30 p-3 sm:p-4">
-            {data.jobs.map((job) => (
-              <JobCard
-                key={job.job_id}
-                job={job}
-                applied={appliedIds.has(job.job_id)}
-                applying={applyingId === job.job_id}
-                applyDisabled={Boolean(applyingId) || applicationBusy || loading || autoApplyActive}
-                applyStatus={applyingId === job.job_id ? applicationStatus : ''}
-                onApply={() => void handleApply(job)}
-                tailoring={tailoringId === job.job_id}
-                tailorDisabled={Boolean(tailoringId) || loading || autoApplyActive}
-                tailorLimitReached={tailorReached}
-                tailorRemaining={
-                  'usage' in subscription ? subscription.usage.remaining?.tailor_resumes : undefined
-                }
-                tailorLimitTitle={
-                  'usage' in subscription
-                    ? tailorLimitReachedMessage(subscription.usage)
-                    : undefined
-                }
-                tailoredUrl={tailoredUrls[job.job_id]}
-                onTailor={() => handleTailor(job)}
-                onTailorUpgrade={() => setPaywallReason('tailor your resume')}
-                tailoredResumeId={tailoredResumeIds[job.job_id]}
-                rematching={
-                  rematchResumeId != null && rematchResumeId === tailoredResumeIds[job.job_id]
-                }
-                matchDisabled={matching}
-                prevScore={prevScores[job.job_id]}
-                onMatchAll={() => void handleMatchWithTailored(tailoredResumeIds[job.job_id])}
-              />
-            ))}
-          </ul>
-
           <Pagination
             page={data.page}
             totalPages={data.total_pages}
-            disabled={loading || autoApplyActive}
+            disabled={loading}
             onGoTo={goToPage}
           />
-        </div>
+        </section>
       ) : data ? (
-        <div className="flex items-center gap-3 border-t border-border px-5 py-6 text-xs text-muted-foreground sm:px-6">
-          <Inbox size={16} className="flex-shrink-0" />
-          No jobs found for this search. Try a different role, city or country.
-        </div>
+        <section className="card overflow-hidden">
+          <div className="flex items-center gap-3 px-5 py-6 text-xs text-muted-foreground sm:px-6">
+            <Inbox size={16} className="flex-shrink-0" />
+            No jobs found for this search. Try a different role, city or country.
+          </div>
+        </section>
       ) : (
-        <div className="flex items-center gap-3 border-t border-border px-5 py-6 text-xs text-muted-foreground sm:px-6">
-          <Search size={16} className="flex-shrink-0" />
-          Enter a role above and search to see jobs from across the web.
-        </div>
+        <section className="card overflow-hidden">
+          <div className="flex items-center gap-3 px-5 py-6 text-xs text-muted-foreground sm:px-6">
+            <Search size={16} className="flex-shrink-0" />
+            Enter a role above and search to see jobs from across the web.
+          </div>
+        </section>
       )}
 
       <SubscribeDialog
@@ -1126,17 +722,167 @@ export default function JobSearchPanel() {
         reason={paywallReason}
         onClose={() => setPaywallReason('')}
       />
-    </section>
+    </div>
   );
 }
 
-function JobCard({
+// The company logo (when the provider gives one) or a tinted monogram fallback.
+function CompanyAvatar({ job, size = 44 }: { job: SearchedJob; size?: number }) {
+  const logo = job.company_details?.logo;
+  const letter = (job.company || '').trim().charAt(0).toUpperCase();
+  if (logo) {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img
+        src={logo}
+        alt=""
+        width={size}
+        height={size}
+        loading="lazy"
+        className="flex-shrink-0 rounded-xl border border-border bg-white object-contain"
+        style={{ width: size, height: size }}
+      />
+    );
+  }
+  return (
+    <div
+      className="flex flex-shrink-0 items-center justify-center rounded-xl border border-border bg-gradient-to-br from-primary/15 to-primary/5 font-bold text-primary"
+      style={{ width: size, height: size, fontSize: size * 0.4 }}
+      aria-hidden="true"
+    >
+      {letter || <Building2 size={size * 0.42} />}
+    </div>
+  );
+}
+
+// A card in the list (the original design). Clicking it opens the job's details in the right pane.
+function JobListRow({
+  job,
+  selected,
+  applied,
+  onSelect,
+}: {
+  job: SearchedJob;
+  selected: boolean;
+  applied: boolean;
+  onSelect: () => void;
+}) {
+  const score = job.match?.score ?? null;
+  const strong = score != null && score >= 70;
+  const salary = formatSalary(job.salary);
+  const posted = formatPosted(job.posted_at);
+  const tags = jobTags(job);
+  const sources = jobSources(job);
+
+  return (
+    <li>
+      <div
+        role="button"
+        tabIndex={0}
+        aria-current={selected ? 'true' : undefined}
+        onClick={onSelect}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onSelect();
+          }
+        }}
+        className={`group flex cursor-pointer items-start gap-4 rounded-xl border bg-card p-3 transition-all hover:shadow-md sm:p-4 ${
+          selected
+            ? 'border-primary ring-1 ring-primary/40'
+            : strong
+              ? 'border-success/30'
+              : 'border-border'
+        }`}
+      >
+        <ScoreRing score={score} />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <p className="truncate text-sm font-semibold text-foreground" title={job.title}>
+              {job.title || 'Untitled job'}
+            </p>
+            {job.url && (
+              <a
+                href={job.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(event) => event.stopPropagation()}
+                className="flex-shrink-0 text-muted-foreground opacity-60 transition-opacity hover:text-info group-hover:opacity-100"
+                title="Open the job posting"
+                aria-label={`Open ${job.title || 'job'} posting`}
+              >
+                <ExternalLink size={13} />
+              </a>
+            )}
+          </div>
+          <p className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+            <Building2 size={12} className="flex-shrink-0" />
+            <span className="truncate">{job.company || 'Company not listed'}</span>
+            {job.location && (
+              <>
+                <span aria-hidden="true">·</span>
+                <MapPin size={12} className="flex-shrink-0" />
+                <span className="truncate">{job.location}</span>
+              </>
+            )}
+            {salary && (
+              <>
+                <span aria-hidden="true">·</span>
+                <Banknote size={12} className="flex-shrink-0" />
+                <span className="truncate">{salary}</span>
+              </>
+            )}
+            {posted && (
+              <>
+                <span aria-hidden="true">·</span>
+                <Clock size={12} className="flex-shrink-0" />
+                <span className="truncate">{posted}</span>
+              </>
+            )}
+          </p>
+          {(tags.length > 0 || score != null || sources.length > 0 || applied) && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <MatchLabel score={score} status={job.match?.status} />
+              {applied && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-success/25 bg-success/10 px-2 py-0.5 text-2xs font-semibold text-success">
+                  <CheckCircle2 size={10} />
+                  Applied
+                </span>
+              )}
+              {sources.length > 0 && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 text-2xs font-medium text-primary"
+                  title={`Found on ${sources.join(', ')}`}
+                >
+                  <Globe size={10} className="flex-shrink-0" />
+                  via {sources.join(', ')}
+                </span>
+              )}
+              {tags.map((tag) => (
+                <span
+                  key={tag}
+                  className="rounded-full border border-border bg-background px-2 py-0.5 text-2xs text-muted-foreground"
+                >
+                  {tag}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </li>
+  );
+}
+
+// The right-hand pane: the selected job's full details, actions and description.
+function JobDetails({
   job,
   applied,
-  applying,
-  applyDisabled,
-  applyStatus,
+  pendingApply,
+  marking,
   onApply,
+  onMarkApplied,
+  onClose,
   tailoring,
   tailorDisabled,
   tailorLimitReached,
@@ -1153,10 +899,11 @@ function JobCard({
 }: {
   job: SearchedJob;
   applied: boolean;
-  applying: boolean;
-  applyDisabled: boolean;
-  applyStatus: ApplicationStatus | '';
+  pendingApply: boolean;
+  marking: boolean;
   onApply: () => void;
+  onMarkApplied: () => void;
+  onClose: () => void;
   tailoring: boolean;
   tailorDisabled: boolean;
   tailorLimitReached: boolean;
@@ -1172,67 +919,75 @@ function JobCard({
   onMatchAll: () => void;
 }) {
   const score = job.match?.score ?? null;
-  const strong = score != null && score >= 70;
   const salary = formatSalary(job.salary);
   const posted = formatPosted(job.posted_at);
   const tags = jobTags(job);
   const sources = jobSources(job);
-  // Apply only after the job is matched, so the extension fills the form against a scored resume.
-  const notMatched = score == null;
-  const applyLabel = applying ? APPLY_STATUS_LABELS[applyStatus || 'opening'] : 'Apply';
+  const description = cleanDescription(job.description);
 
   return (
-    <li
-      className={`group flex items-start gap-4 rounded-xl border bg-card p-3 transition-shadow hover:shadow-md sm:p-4 ${
-        strong ? 'border-success/30' : 'border-border'
-      }`}
-    >
-      <ScoreRing score={score} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          <p className="truncate text-sm font-semibold text-foreground" title={job.title}>
-            {job.title || 'Untitled job'}
-          </p>
-          {job.url && (
-            <a
-              href={job.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex-shrink-0 text-muted-foreground opacity-60 transition-opacity hover:text-info group-hover:opacity-100"
-              title="Open the job posting"
-              aria-label={`Open ${job.title || 'job'} posting`}
-            >
-              <ExternalLink size={13} />
-            </a>
-          )}
+    <article className="flex min-h-full flex-col">
+      {/* Top bar: back to the list (mobile) and a close (X) that returns to the full-width list */}
+      <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-border bg-card/95 px-5 py-2.5 backdrop-blur">
+        <button
+          type="button"
+          onClick={onClose}
+          className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground lg:hidden"
+        >
+          <ArrowLeft size={14} />
+          Back to list
+        </button>
+        <span className="hidden text-2xs font-semibold uppercase tracking-wide text-muted-foreground lg:block">
+          Job details
+        </span>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close job details"
+          title="Close"
+          className="ml-auto flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          <X size={16} />
+        </button>
+      </div>
+
+      {/* Header */}
+      <div className="border-b border-border bg-card px-5 py-5 sm:px-6">
+        <div className="flex items-start gap-4">
+          <CompanyAvatar job={job} size={56} />
+          <div className="min-w-0 flex-1">
+            <h2 className="text-lg font-bold leading-snug text-foreground">
+              {job.title || 'Untitled job'}
+            </h2>
+            <p className="mt-0.5 text-sm font-medium text-foreground">
+              {job.company || 'Company not listed'}
+            </p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              {job.location && (
+                <span className="inline-flex items-center gap-1">
+                  <MapPin size={12} className="flex-shrink-0" />
+                  {job.location}
+                </span>
+              )}
+              {salary && (
+                <span className="inline-flex items-center gap-1">
+                  <Banknote size={12} className="flex-shrink-0" />
+                  {salary}
+                </span>
+              )}
+              {posted && (
+                <span className="inline-flex items-center gap-1">
+                  <Clock size={12} className="flex-shrink-0" />
+                  {posted}
+                </span>
+              )}
+            </div>
+          </div>
         </div>
-        <p className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
-          <Building2 size={12} className="flex-shrink-0" />
-          <span className="truncate">{job.company || 'Company not listed'}</span>
-          {job.location && (
-            <>
-              <span aria-hidden="true">·</span>
-              <MapPin size={12} className="flex-shrink-0" />
-              <span className="truncate">{job.location}</span>
-            </>
-          )}
-          {salary && (
-            <>
-              <span aria-hidden="true">·</span>
-              <Banknote size={12} className="flex-shrink-0" />
-              <span className="truncate">{salary}</span>
-            </>
-          )}
-          {posted && (
-            <>
-              <span aria-hidden="true">·</span>
-              <Clock size={12} className="flex-shrink-0" />
-              <span className="truncate">{posted}</span>
-            </>
-          )}
-        </p>
-        {(tags.length > 0 || score != null || sources.length > 0) && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+
+        {/* Match + source + tags */}
+        {(score != null || sources.length > 0 || tags.length > 0) && (
+          <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
             <MatchLabel score={score} status={job.match?.status} prev={prevScore} />
             {sources.length > 0 && (
               <span
@@ -1253,60 +1008,139 @@ function JobCard({
             ))}
           </div>
         )}
-      </div>
-      <div className="flex flex-shrink-0 flex-col items-stretch gap-1.5">
-        {applied ? (
-          <span className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-success/25 bg-success/10 px-3 py-2 text-xs font-semibold text-success">
-            <CheckCircle2 size={13} />
-            Applied
-          </span>
-        ) : (
-          <button
-            type="button"
-            onClick={onApply}
-            disabled={applyDisabled || !job.url || notMatched}
-            title={
-              !job.url
-                ? 'No application link'
-                : notMatched
-                  ? 'Match this job with your resume first'
-                  : 'Apply with your resume through the extension'
-            }
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-              strong
-                ? 'bg-primary text-primary-foreground shadow-sm hover:bg-primary/90'
-                : 'border border-border bg-background text-foreground hover:border-primary/50 hover:text-primary'
-            }`}
-          >
-            {applying ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
-            {applyLabel}
-          </button>
-        )}
-        <TailorResumeButton
-          tailoredUrl={tailoredUrl}
-          tailoring={tailoring}
-          disabled={tailorDisabled}
-          limitReached={tailorLimitReached}
-          remaining={tailorRemaining}
-          limitTitle={tailorLimitTitle}
-          onTailor={onTailor}
-          onUpgrade={onTailorUpgrade}
-        />
+
+        {/* Actions — open the posting to apply manually, then track it as applied */}
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          {applied ? (
+            <>
+              <span className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-success/25 bg-success/10 px-4 py-2 text-sm font-semibold text-success">
+                <CheckCircle2 size={15} />
+                Applied
+              </span>
+              {job.url && (
+                <a
+                  href={job.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-4 py-2 text-sm font-semibold text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                  title="Open the original posting"
+                >
+                  <ExternalLink size={15} />
+                  View posting
+                </a>
+              )}
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={onApply}
+                disabled={!job.url}
+                title={job.url ? 'Open the posting in a new tab to apply' : 'No application link'}
+                className="btn-primary glow-primary justify-center px-5 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ExternalLink size={15} />
+                Apply
+              </button>
+              <button
+                type="button"
+                onClick={onMarkApplied}
+                disabled={marking}
+                title="Mark this job as applied so it's tracked in Applied jobs"
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  pendingApply
+                    ? 'bg-primary text-primary-foreground shadow-sm hover:bg-primary/90'
+                    : 'border border-border bg-background text-foreground hover:border-primary/50 hover:text-primary'
+                }`}
+              >
+                {marking ? (
+                  <Loader2 size={15} className="animate-spin" />
+                ) : (
+                  <CheckCircle2 size={15} />
+                )}
+                Mark as applied
+              </button>
+            </>
+          )}
+          <TailorResumeButton
+            tailoredUrl={tailoredUrl}
+            tailoring={tailoring}
+            disabled={tailorDisabled}
+            limitReached={tailorLimitReached}
+            remaining={tailorRemaining}
+            limitTitle={tailorLimitTitle}
+            onTailor={onTailor}
+            onUpgrade={onTailorUpgrade}
+          />
+        </div>
         {tailoredResumeId != null && (
           <button
             type="button"
             onClick={onMatchAll}
             disabled={matchDisabled}
             title="Re-score every job against this tailored resume"
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-primary/30 bg-primary/5 px-3 py-1.5 text-2xs font-semibold text-primary transition-colors hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
+            className="mt-2 inline-flex items-center justify-center gap-1.5 rounded-lg border border-primary/30 bg-primary/5 px-3 py-1.5 text-2xs font-semibold text-primary transition-colors hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {rematching ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
             {rematching ? 'Matching…' : 'Match all jobs with new resume'}
           </button>
         )}
+        {pendingApply && !applied && (
+          <p className="mt-2.5 flex items-start gap-1.5 rounded-lg border border-info/25 bg-info/10 px-3 py-2 text-2xs text-info">
+            <ExternalLink size={13} className="mt-px flex-shrink-0" />
+            Opened the posting in a new tab. Once you&rsquo;ve submitted your application there,
+            choose &ldquo;Mark as applied&rdquo; so we can track it.
+          </p>
+        )}
       </div>
-    </li>
+
+      {/* Description */}
+      <div className="px-5 py-5 sm:px-6">
+        <h3 className="mb-2.5 flex items-center gap-1.5 text-sm font-semibold text-foreground">
+          <Briefcase size={14} className="text-muted-foreground" />
+          About this role
+        </h3>
+        {description ? (
+          <p className="whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground">
+            {description}
+          </p>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            No description was provided for this posting.{' '}
+            {job.url ? 'Open the posting to read the full details.' : ''}
+          </p>
+        )}
+      </div>
+    </article>
   );
+}
+
+// Job descriptions arrive as HTML or plain text; render them as readable plain text. Stripping
+// tags (rather than injecting HTML) keeps this safe from script/markup in the provider's payload.
+function cleanDescription(raw?: string): string {
+  if (!raw) return '';
+  let text = raw
+    // Preserve structure: turn block ends and <br> into newlines, list items into bullets.
+    .replace(/<\s*(br|\/p|\/div|\/li|\/h[1-6]|\/ul|\/ol)\s*\/?>/gi, '\n')
+    .replace(/<\s*li[^>]*>/gi, '• ')
+    // Drop every remaining tag.
+    .replace(/<[^>]+>/g, '');
+  // Decode the handful of HTML entities that actually appear in job text.
+  text = text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;|&rsquo;|&lsquo;/gi, "'")
+    .replace(/&mdash;/gi, '—')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&bull;/gi, '•');
+  // Tidy whitespace: trim line ends and collapse long runs of blank lines.
+  return text
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 function Pagination({
@@ -1350,8 +1184,8 @@ function Pagination({
 
 function ResultsSkeleton() {
   return (
-    <div className="space-y-2 border-t border-border bg-muted/30 p-3 sm:p-4">
-      {[0, 1, 2, 3].map((index) => (
+    <div className="space-y-2 bg-muted/30 p-3 sm:p-4">
+      {[0, 1, 2, 3, 4].map((index) => (
         <div
           key={index}
           className="flex items-center gap-4 rounded-xl border border-border bg-card p-4"
@@ -1360,8 +1194,8 @@ function ResultsSkeleton() {
           <div className="flex-1 space-y-2">
             <Skeleton className="h-3.5 w-1/3" />
             <Skeleton className="h-3 w-1/2" />
+            <Skeleton className="h-3 w-1/4" />
           </div>
-          <Skeleton className="h-8 w-20 rounded-lg" />
         </div>
       ))}
     </div>

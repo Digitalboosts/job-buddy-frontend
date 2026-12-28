@@ -258,6 +258,9 @@
 .linkedin {
   margin-top: 20px;
   text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 .nextHint {
   display: flex;
